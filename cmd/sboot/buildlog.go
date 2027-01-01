@@ -24,6 +24,10 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -70,6 +74,12 @@ type headTailCapture struct {
 	firstErr      []byte
 	firstErrLines int
 	firstErrState int // 0 looking, 1 inside the block, 2 done
+
+	// The build is not cargo's (grade.go), so clang's, ld.lld's and make's forms open a
+	// block too (cbuild.go). included holds the `In file included from` lines just above.
+	notCargo bool
+	inC      bool
+	included []byte
 }
 
 const (
@@ -90,13 +100,19 @@ func (c *headTailCapture) keepFirstError(l string) {
 	case 0:
 		m := compileErrHeaderRe.FindStringSubmatch(plain)
 		if m == nil || (m[1] == "" && isCargoSummary(strings.TrimSpace(m[2]))) {
-			return
+			if !c.notCargo || !c.opensCBlock(plain, l) {
+				return
+			}
 		}
 		c.firstErrState = 1
 		c.firstErr = append(c.firstErr, l...)
 		c.firstErrLines = 1
 	case 1:
-		if strings.TrimSpace(plain) == "" || startsTopLevel(plain) ||
+		ends := strings.TrimSpace(plain) == "" || startsTopLevel(plain)
+		if c.inC {
+			ends = endsCBlock(plain)
+		}
+		if ends ||
 			c.firstErrLines >= buildLogFirstErrLines || len(c.firstErr)+len(l) > buildLogFirstErrBytes {
 			c.firstErrState = 2
 			return
@@ -104,6 +120,23 @@ func (c *headTailCapture) keepFirstError(l string) {
 		c.firstErr = append(c.firstErr, l...)
 		c.firstErrLines++
 	}
+}
+
+// opensCBlock is whether this line opens a C build's error. The lines that say which file
+// included a header come before the error in it, so they are held until it does.
+func (c *headTailCapture) opensCBlock(plain, l string) bool {
+	if cIncludedRe.MatchString(plain) {
+		if len(c.included)+len(l) <= buildLogFirstErrBytes/2 {
+			c.included = append(c.included, l...)
+		}
+		return false
+	}
+	_, _, _, c.inC = cHeader(plain)
+	if c.inC {
+		c.firstErr = append(c.firstErr, c.included...)
+	}
+	c.included = nil
+	return c.inC
 }
 
 func newHeadTailCapture() *headTailCapture { return &headTailCapture{} }
@@ -178,6 +211,139 @@ func (c *headTailCapture) text() string {
 		out += tail
 	}
 	return out
+}
+
+// downloadFailedMarker is the line a course's build tool prints on its ERROR stream,
+// alone on its line, when the build stopped because a file could not be downloaded
+// (sprint 23 #348). The learner's code is not what failed, so the CLI ends that build
+// with downloadFailedLine instead of "fix the errors above". Permanent once a CLI that
+// reads it is tagged: a released binary matches these bytes. The learner sees the line
+// too, so it is words and not a token.
+const downloadFailedMarker = "[sboot] download failed"
+
+// markerWatch is an io.Writer that remembers whether one whole line of what passed
+// through it was downloadFailedMarker. It watches the build's stderr alone, and the
+// live stream rather than headTailCapture's record, which merges the two streams and
+// drops the middle of a long build.
+type markerWatch struct {
+	line []byte // the current partial line, up to markerLineMax
+	long bool   // the current line passed markerLineMax: it is not the marker
+	seen bool
+}
+
+// Room for the marker, a colour sequence each side and a CR.
+const markerLineMax = 256
+
+func (w *markerWatch) Write(p []byte) (int, error) {
+	n := len(p)
+	for {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			w.add(p)
+			return n, nil
+		}
+		w.add(p[:i])
+		w.endLine()
+		p = p[i+1:]
+	}
+}
+
+func (w *markerWatch) add(b []byte) {
+	if w.long || len(w.line)+len(b) > markerLineMax {
+		w.long = true
+		return
+	}
+	w.line = append(w.line, b...)
+}
+
+func (w *markerWatch) endLine() {
+	line := stripANSI(string(w.line))
+	// Or, under SBOOT_OFFLINE, cargo's own words for a crate it was not let download: every
+	// version names its flag there.
+	if !w.long && strings.TrimRight(line, " \t\r") == downloadFailedMarker || offline() && strings.Contains(line, "--offline") {
+		w.seen = true
+	}
+	w.line, w.long = w.line[:0], false
+}
+
+// found is asked once the build has ended, so a last line with no newline counts.
+func (w *markerWatch) found() bool {
+	w.endLine()
+	return w.seen
+}
+
+// downloadFailedLine is what a build that carried the marker ends with, for every verb
+// that builds. "Not the cause", never "nothing is wrong with your code": the run
+// stopped before anything checked it (the PM's words, 2026-12-22). The verb then names
+// the next command: downloadRetryLine, or submit's own refusal (reportGateFailure).
+const downloadFailedLine = "A download failed; your code is not the cause. The lines above say why."
+
+// offlineBuildLine is downloadFailedLine under SBOOT_OFFLINE, where a build is told to download
+// nothing (buildEnv), and offlineToolchainLine is for a pinned toolchain that is not here.
+const (
+	offlineBuildLine     = "SBOOT_OFFLINE is set, so nothing was downloaded, and this build needs something that is not on this machine. Your code was not judged."
+	offlineToolchainLine = "sboot: SBOOT_OFFLINE is set, and the Rust toolchain this course uses is not on this machine, so nothing was built. Unset it and run this command again."
+)
+
+// downloadStopped is the line a build that stopped at a download ends with.
+func downloadStopped() string {
+	if offline() {
+		return offlineBuildLine
+	}
+	return downloadFailedLine
+}
+
+// buildEnv is the environment of what the course has sboot start: its build, and what `sboot run`
+// and `sboot debug` boot. It makes SBOOT_OFFLINE hold there (G5190): cargo by its own setting
+// (the engine sets the same for the runs it grades), and any other tool, a course's curl among
+// them, by a proxy that is not there. A server on this machine is still reached, and a NO_PROXY of
+// hers opens nothing else. What remains: a program that asks the network itself, past both.
+// rustup obeys neither, so toolchainHere asks before it.
+// Her CDPATH is not in it: main drops that from sboot's own environment, which the engine has too (G7276).
+func buildEnv() []string {
+	env := os.Environ()
+	if !offline() {
+		return env
+	}
+	env = append(env, "CARGO_NET_OFFLINE=true", "no_proxy=localhost,127.0.0.1,::1", "NO_PROXY=localhost,127.0.0.1,::1")
+	for _, name := range []string{"http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"} {
+		env = append(env, name+"=http://127.0.0.1:9")
+	}
+	return env
+}
+
+// toolchainHere reports, under SBOOT_OFFLINE, whether the toolchain a staging root pins is on
+// this machine, and says so when it is not. rustup's cargo installs a missing one, or a missing
+// part of one, at any call; this call lets it look for them in a folder that does not exist.
+func toolchainHere(run string) bool {
+	if !offline() || !fileExists(filepath.Join(run, "rust-toolchain.toml")) {
+		return true
+	}
+	cmd := exec.Command("cargo", "--version")
+	cmd.Dir = run
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "RUSTUP_AUTO_INSTALL=") { // the engine does not pass it on
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "RUSTUP_DIST_SERVER=file:///sboot-offline", "RUSTUP_UPDATE_ROOT=file:///sboot-offline")
+	out, err := cmd.CombinedOutput()
+	// Only on rustup's own words for a download it set out to make. Whatever else is wrong with
+	// this cargo, the build says it better.
+	if err == nil || !bytes.Contains(out, []byte("syncing channel updates")) && !bytes.Contains(out, []byte("sboot-offline")) {
+		return true
+	}
+	debugf("cargo --version in %s: %v\n%s", run, err, out)
+	fmt.Fprintln(os.Stderr, offlineToolchainLine)
+	return false
+}
+
+// downloadRetryLine names the command to run again; verb is the learner's.
+func downloadRetryLine(verb, stage string) string {
+	if offline() {
+		return "Unset SBOOT_OFFLINE, then run `sboot " + verb + " " + stage + "` again. After that, the same command works with it set."
+	}
+	return "Check your connection, then run `sboot " + verb + " " + stage + "` again."
 }
 
 // stripANSI removes CSI/OSC escape sequences. Deliberately conservative: it drops

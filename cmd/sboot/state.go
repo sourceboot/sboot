@@ -20,13 +20,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // l2Threshold is the number of consecutive failures of one check that earns
@@ -71,7 +75,21 @@ type guidanceState struct {
 	// not a thing; a passing check cannot be hinted anyway (runHint refuses), so
 	// reset would only ever re-gate a learner who regressed back into the same
 	// hole. Contrast Fails above, which measures being stuck NOW and so clears.
+	// Two exceptions: a new failure kind (RungKinds, below), and rungs climbed while
+	// the lab's last run counted nothing, put back by the next run that counts
+	// (countedNothingRun.Before, G4314).
 	Rungs map[string]int `json:"hint_rungs,omitempty"`
+	// "course/stage/check-id" -> every KIND of failure (failureKind: a panic, a
+	// `not ok` the kernel reported, a hang, no transcript) the check has shown when
+	// its rung climbed, in the order first seen. The ladder restarts at rung 1 ONCE
+	// PER NEW KIND (D-LINUX-6, sprint 12 #188, G2829): the kir W4 review's learner
+	// asked for hint 1 at the starter's panic and met the real bug at "hint 2 of
+	// 2", never seeing rung 1 for it. A kind already seen never restarts it, so a
+	// check whose failure alternates between two kinds (a hang and a panic, by
+	// timing) keeps climbing to the reveal; within one kind the marker stays
+	// monotonic, as above, and a run with no recorded evidence never restarts it.
+	// An older binary ignores the field and keeps the plain monotonic marker.
+	RungKinds map[string][]string `json:"hint_rung_kinds_seen,omitempty"`
 	// "course/stage" -> the check ids that FAILED in the most recent graded run,
 	// in verdict order. What a bare `sboot hint <stage>` targets (the first one),
 	// and how it can tell "everything passes" from "never graded". Only written
@@ -86,6 +104,54 @@ type guidanceState struct {
 	// ledger G467). Append-only like every field here: an older binary does not
 	// see it, and a run with nothing absent deletes the entry.
 	Absent map[string][]string `json:"last_absent,omitempty"`
+	// "course/stage" -> the ids in LastFailed that the run's task listing lists as
+	// WHOLE-LAB rows while tasks remain (grader/tasks.go TaskListing.Lab: `task =
+	// "lab"`, printed "waits for every task"), in the same order. A not-started
+	// hint offers the rows that ran and failed, and a whole-lab row is waiting on
+	// the tasks, not a failure the learner can act on (2026-11-19, sprint 12 #198,
+	// D-12, G2851: kernel-in-rust lab 04's `df.on.ist` was offered as "failed in
+	// your last run" over the starter). Written and deleted like Absent.
+	WholeLab map[string][]string `json:"last_whole_lab,omitempty"`
+	// "course/stage" -> what the most recent graded run's `not yet implemented`
+	// panic named (the text after "not yet implemented: ", "" when it named
+	// nothing), read out of ANY row's evidence, an absent row's included —
+	// recordListed drops an absent row's own evidence, and a run that stops at a
+	// stub reads every row of the task absent (kernel-in-rust lab 04 at state 03:
+	// `panic: kernel/src/gdt.rs:32: not yet implemented: lab 04 tasks 2–4 — …`).
+	// The held footer of a not-started hint says the run stopped there and names
+	// the task (2026-11-20, sprint 12 #198 for #182's (c), G2875). Absent: the run
+	// printed no such panic. The learner's own kernel's words, never the rubric's.
+	StubPanic map[string]string `json:"last_stub_panic,omitempty"`
+	// "course/stage" -> whether the most recent graded run's transcript did NOT
+	// arrive: true when the run's LBX_GATE record is `nothing-arrived` (B160, from
+	// 0.25.0; any wording of the engine's sentence), or when any row's evidence,
+	// an absent row's included, is one of the
+	// engine's sentences for a run in which nothing from the course's tests
+	// arrived (hint.go nothingArrived): the no-nonce-line sentence (noTranscriptMark,
+	// grader/nonce.go nonceGate), and since G4312 the empty capture's "your kernel
+	// never ran" (grader/guidance.go's L21 gate, which the nonce gate never speaks
+	// over; 0.24.0 served it the no-output entry) and a kernel that never reached
+	// its entry point; false otherwise. Written on every graded run with ids. Read
+	// out of ANY row's evidence for the reason StubPanic is: recordListed drops
+	// an absent row's own evidence, and a row the engine lists `absent` while it
+	// FAILS (a serial, fb, vga or static partner row; G2845) left "every failing
+	// row absent" standing for "nothing on the wire" when the transcript had
+	// arrived — kernel-in-rust lab 02's line-ending row at 5/6 was answered with
+	// `serial.no_output` (2026-12-15, QA branch validation of ee30a18b0, BVL13-1,
+	// G4299; this field G4300). Missing for a stage: the run was recorded by a
+	// CLI before the field, and the hint keeps that CLI's reading.
+	NoTranscript map[string]bool `json:"last_no_transcript,omitempty"`
+	// "course/stage" -> the most recent graded run, when it COUNTED NOTHING although the
+	// kernel printed something (hint.go countedNothing: every failing row carries one
+	// engine run-gate sentence — the nonce's or the trail's — and no row passed; B115,
+	// 2026-12-15, G4313): that sentence, as `sboot test` printed it, and the current
+	// task's rows. Deleted by the next graded run that does not count nothing, which
+	// first puts back the rungs climbed under it (countedNothingRun.Before). A bare
+	// `sboot hint` answers with the sentence and opens no hint; a named one climbs the
+	// row's ladder under "your last run counted nothing"; bare `sboot` says "counted
+	// nothing". An older binary ignores it and drops it on its next save, and this one
+	// then reads the stage as it did before the field.
+	CountedNothing map[string]*countedNothingRun `json:"last_counted_nothing,omitempty"`
 	// "course/stage/check-id" -> the LAYER 0 observation the most recent graded
 	// run produced for a check that FAILED — the learner's own evidence, verbatim
 	// as the engine generated it (grader/guidance.go Observe).
@@ -104,11 +170,17 @@ type guidanceState struct {
 	// "course/stage" -> why the most recent LOCAL run produced no verdict at all:
 	// "build" (the course's build command ran and failed), "toolchain:<tool>"
 	// (it never started) or "engine" (the grading engine refused the lab and
-	// exited >= 2 — G238). NOT a score and never rendered as one — the L2a rule
+	// exited >= 2 — G238; or no place for temporary files, G7992). NOT a score and never rendered as one — the L2a rule
 	// stands — it exists so `sboot hint` can answer a learner whose build is
 	// broken instead of telling them to run the test they just ran (dogfood
 	// F00-5). Cleared by the next run that actually grades something.
 	RunError map[string]string `json:"last_run_error,omitempty"`
+	// "course/stage" -> true when that run was a build whose tool said a DOWNLOAD
+	// failed (buildlog.go downloadFailedMarker; sprint 23 #348). Recorded by the run,
+	// because BuildOut cannot be searched for the marker: it merges stdout with stderr
+	// and drops the middle. RunError stays "build", the word every released binary
+	// knows; an older one drops this field on its next save and hints as it always did.
+	DownloadFailed map[string]bool `json:"last_download_failed,omitempty"`
 	// "course/stage" -> what the BUILD printed when it produced no verdict: head
 	// and tail, bounded, colour stripped (buildlog.go, maxBuildOutBytes).
 	//
@@ -122,6 +194,10 @@ type guidanceState struct {
 	// Never echoed back verbatim: `sboot hint` matches signatures against it and
 	// prints ITS OWN authored answer (toolchain.go). The learner has already read
 	// the real text — it was on their screen.
+	//
+	// SECOND MEANING, from sboot 0.25.0 (B330): when RunError is "engine", the refusal's
+	// lines that name a Cargo.toml in a folder of hers, never the root one (grade.go
+	// manifestLines), else nothing.
 	BuildOut map[string]string `json:"last_build_output,omitempty"`
 	// "course/stage" -> how deep `sboot hint` has gone into the BUILD-FAILURE ladder
 	// (buildhint.go, 2026-09-13), and for WHICH first compiler error.
@@ -209,6 +285,106 @@ type guidanceState struct {
 	dirty bool
 }
 
+// countedNothingRun is one stage's CountedNothing record.
+type countedNothingRun struct {
+	// The engine's run-gate sentence, the row's whole Layer 0, bounded by
+	// boundCountedNothing.
+	Text string `json:"text"`
+	// The rows a named `sboot hint <stage> <check>` is offered for: the listing's
+	// current task's rows, in the failing set's order; every failing row on the flat
+	// path (no listing: a lab with no task list, or a run under `--checks`), or when
+	// the current task owns none of them.
+	Rows []string `json:"rows,omitempty"`
+	// Task is true when Rows are the current task's, so the bare answer says "this
+	// task's checks", and "this lab's checks" otherwise (B119 Q4, G4687). A record
+	// without it says "this lab's checks".
+	Task bool `json:"task,omitempty"`
+	// The serial log the run left (<run>/build/serial.log), as serialLogStamp names
+	// it, or "" when the run left none. The log is one per COURSE, rewritten by the
+	// next run of any of its labs, so a bare `sboot hint` points at it only while the
+	// file is still this one (countedNothingLog). Added after debcbc846's review
+	// (2026-12-15): lab 02 counted nothing, lab 03 ran, and the hint named the log as
+	// lab 02's run while it held lab 03's. A record without it names no log.
+	Log string `json:"log,omitempty"`
+	// Row id -> where its ladder stood (Rungs, RungKinds) before its first climb while
+	// this record stood (bumpRung), whether a named ask climbed it under "your last run
+	// counted nothing" or after a build that failed since (nothing counted then either).
+	// The next run that COUNTS puts each row back exactly there (setCountedNothing),
+	// pass or fail; a build that fails restores nothing, and a second run that counts
+	// nothing carries the map into its record, so the value is the one from before the
+	// first climb. Rungs climbed while nothing counted are not spent; a rung a real
+	// failure earned before the record is the value restored, so it stays spent (B115
+	// O1, option B, 2026-12-15, G4314: after the panic was fixed, the first real failure
+	// of a row climbed under the record answered "You've seen every written hint", the
+	// symptom G2852 stops). An older binary drops the whole record on its next save,
+	// and the rungs then stay spent, as 0.24.0 left them.
+	Before map[string]*rungMark `json:"rungs_before,omitempty"`
+}
+
+// rungMark is one row's ladder as it stood: its rung and the failure kinds seen.
+type rungMark struct {
+	Rung  int      `json:"rung,omitempty"`
+	Kinds []string `json:"kinds,omitempty"`
+}
+
+// serialLogStamp identifies a serial log by its content: "sha256:" and the hex digest
+// of its bytes, or "" when it cannot be read. The content, not the modification time,
+// because the sentence the bare hint prints is about what the file HOLDS, and a time
+// is only as fine as the file system that keeps it (2 s on FAT, 100 ns on NTFS, the
+// Windows side's on a WSL2 drvfs mount) and repeats after a clock is set back; a
+// digest is the same on every OS the CLI runs on. Two runs never leave the same bytes
+// on a gated lab (each prints its own `# sboot nonce`), and if two ever did, the file
+// would still hold exactly what that run printed. One read of the log, which the
+// engine bounds with the capture, at the record and at the bare hint.
+func serialLogStamp(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return "sha256:" + sha256hex(b)
+}
+
+// maxCountedNothingBytes bounds the stored sentence. Every run-gate sentence the engine
+// writes is under 400 bytes but one: the wrong-nonce sentence quotes the learner's own
+// session line, which has no bound. A longer text keeps its first and last bytes around
+// " … " (boundCountedNothing), so the engine's words at both ends survive and only the
+// middle of the learner's quoted line is cut; the run still reads as one that counted
+// nothing. Below the evidence store's 2048 (maxEvidenceBytes) on purpose: the bare hint
+// prints it whole.
+const maxCountedNothingBytes = 1024
+
+// countedNothingTailBytes is how much of a cut text's end boundCountedNothing keeps:
+// more than the longest tail any run-gate sentence carries after its variable part.
+const countedNothingTailBytes = 320
+
+// boundCountedNothing is s, or, over maxCountedNothingBytes, its head and its last
+// countedNothingTailBytes joined by " … ", cut on rune boundaries, within the bound.
+func boundCountedNothing(s string) string {
+	if len(s) <= maxCountedNothingBytes {
+		return s
+	}
+	const mark = " … "
+	h := maxCountedNothingBytes - countedNothingTailBytes - len(mark)
+	for h > 0 && !utf8.RuneStart(s[h]) {
+		h--
+	}
+	t := len(s) - countedNothingTailBytes
+	for t < len(s) && !utf8.RuneStart(s[t]) {
+		t++
+	}
+	// Nor inside a `\u{1b}` escape the engine wrote in the learner's quoted line (at most
+	// 10 bytes): the head ends before it, the tail starts after it, so both only shrink.
+	if i := strings.LastIndexByte(s[:h], '\\'); i >= 0 && h-i < 10 && strings.HasPrefix(s[i:], `\u{`) && !strings.Contains(s[i:h], "}") {
+		h = i
+	}
+	if i := strings.LastIndexByte(s[:t], '\\'); i >= 0 && t-i < 10 && strings.HasPrefix(s[i:], `\u{`) && !strings.Contains(s[i:t], "}") {
+		if j := strings.IndexByte(s[t:], '}'); j >= 0 {
+			t += j + 1
+		}
+	}
+	return s[:h] + mark + s[t:]
+}
+
 // courseSync is one course's server-derived progress, cached for offline
 // orientation ("as of last sync").
 type courseSync struct {
@@ -287,22 +463,28 @@ func stateDir() (string, error) {
 // reset is one lost escalation.
 func loadState() *guidanceState {
 	s := &guidanceState{
-		Version:    stateVersion,
-		Fails:      map[string]int{},
-		Rungs:      map[string]int{},
-		Evidence:   map[string]string{},
-		LastFailed: map[string][]string{},
-		Absent:     map[string][]string{},
-		RunError:   map[string]string{},
-		BuildOut:   map[string]string{},
-		BuildHints: map[string]*buildHintMark{},
-		StubHints:  map[string]*buildHintMark{},
-		Blocked:    map[string]string{},
-		Sync:       map[string]*courseSync{},
-		LastScore:  map[string]string{},
-		LastRed:    map[string]string{},
-		Nudged:     map[string]string{},
+		Version:      stateVersion,
+		Fails:        map[string]int{},
+		Rungs:        map[string]int{},
+		RungKinds:    map[string][]string{},
+		Evidence:     map[string]string{},
+		LastFailed:   map[string][]string{},
+		Absent:       map[string][]string{},
+		WholeLab:     map[string][]string{},
+		StubPanic:    map[string]string{},
+		NoTranscript: map[string]bool{},
+		RunError:     map[string]string{},
+		BuildOut:     map[string]string{},
+		BuildHints:   map[string]*buildHintMark{},
+		StubHints:    map[string]*buildHintMark{},
+		Blocked:      map[string]string{},
+		Sync:         map[string]*courseSync{},
+		LastScore:    map[string]string{},
+		LastRed:      map[string]string{},
+		Nudged:       map[string]string{},
 	}
+	s.CountedNothing = map[string]*countedNothingRun{}
+	s.DownloadFailed = map[string]bool{}
 	dir, err := stateDir()
 	if err != nil {
 		return s
@@ -322,6 +504,9 @@ func loadState() *guidanceState {
 	if loaded.Rungs != nil {
 		s.Rungs = loaded.Rungs
 	}
+	if loaded.RungKinds != nil {
+		s.RungKinds = loaded.RungKinds
+	}
 	if loaded.Evidence != nil {
 		s.Evidence = loaded.Evidence
 	}
@@ -331,8 +516,23 @@ func loadState() *guidanceState {
 	if loaded.Absent != nil {
 		s.Absent = loaded.Absent
 	}
+	if loaded.StubPanic != nil {
+		s.StubPanic = loaded.StubPanic
+	}
+	if loaded.WholeLab != nil {
+		s.WholeLab = loaded.WholeLab
+	}
+	if loaded.NoTranscript != nil {
+		s.NoTranscript = loaded.NoTranscript
+	}
+	if loaded.CountedNothing != nil {
+		s.CountedNothing = loaded.CountedNothing
+	}
 	if loaded.RunError != nil {
 		s.RunError = loaded.RunError
+	}
+	if loaded.DownloadFailed != nil {
+		s.DownloadFailed = loaded.DownloadFailed
 	}
 	if loaded.BuildOut != nil {
 		s.BuildOut = loaded.BuildOut
@@ -493,9 +693,28 @@ func (s *guidanceState) record(course, stage string, checks []localCheck) {
 	s.recordListed(course, stage, checks, nil)
 }
 
-func (s *guidanceState) recordListed(course, stage string, checks []localCheck, tasks *taskListing) {
+// recordListed is record with the run's task listing (nil for the flat path). It
+// reports whether the run was recorded: false when it carried no check (a build that
+// failed, a refusal), which leaves every per-lab record as it was.
+func (s *guidanceState) recordListed(course, stage string, checks []localCheck, tasks *taskListing) bool {
 	var failing, absent []string
 	haveIDs := false
+	panicked, named := "", false
+	noTranscript := false
+	for _, c := range checks {
+		if !named && c.id != "" {
+			panicked, named = stubPanicNamed(c.evidence)
+		}
+		// The engine's LBX_GATE record says so first (B160: `nothing-arrived`, the run with
+		// no session line); the sentences are the fallback for an engine from before the
+		// record, and the only reading for the runs no record carries (observeCheck's
+		// empty capture and entry-point sentences). Reading the record keeps a reworded
+		// no-session-line sentence from turning this run into "not started" (fix round
+		// 1 of #333, review 1's must-fix 2).
+		if c.id != "" && (nothingArrived(c.evidence) || (c.gated && c.gate == gateRecordNothingArrived)) {
+			noTranscript = true
+		}
+	}
 	for _, c := range checks {
 		if c.id == "" {
 			continue
@@ -538,7 +757,7 @@ func (s *guidanceState) recordListed(course, stage string, checks []localCheck, 
 		}
 	}
 	if !haveIDs {
-		return
+		return false
 	}
 	lk := course + "/" + stage
 	_, had := s.LastFailed[lk]
@@ -546,22 +765,177 @@ func (s *guidanceState) recordListed(course, stage string, checks []localCheck, 
 	// it used to leave no trace, so `sboot hint` right after it told the learner
 	// to run the `sboot test` they had just run (ledger G631, RFB-A-2).
 	s.setAbsent(lk, absent)
+	// Only while tasks remain: once every task is done the list prints a failing
+	// whole-lab row in full, as the failure it then is.
+	var wholeLab []string
+	if tasks != nil && tasks.Current > 0 {
+		for _, id := range failing {
+			if containsString(tasks.Lab, id) {
+				wholeLab = append(wholeLab, id)
+			}
+		}
+	}
+	s.setIDs(s.WholeLab, lk, wholeLab)
+	s.setStubPanic(lk, panicked, named)
+	if was, had := s.NoTranscript[lk]; !had || was != noTranscript {
+		s.NoTranscript[lk] = noTranscript
+		s.dirty = true
+	}
 	if tasks != nil && tasks.Current > 0 {
 		failing = currentTaskFirst(failing, tasks)
 	}
+	s.setCountedNothing(lk, countedNothing(checks), failing, tasks)
 	if had && sameStrings(s.LastFailed[lk], failing) {
-		return
+		return true
 	}
 	if failing == nil {
 		failing = []string{} // an EXPLICIT empty list means "graded, all passing"
 	}
 	s.LastFailed[lk] = failing
 	s.dirty = true
+	return true
 }
 
 // currentTaskFirst reorders a failing set so the current task's own rows lead it,
 // the rest keeping their rubric order behind them.
 func currentTaskFirst(failing []string, tasks *taskListing) []string {
+	own := currentTaskRows(tasks)
+	// Within the head, a row that RAN and failed leads a row whose test does not
+	// exist yet: a bare `sboot hint` then answers the failure with its evidence
+	// rather than the unwritten test with a generic rung.
+	var head, headAbsent, tail []string
+	for _, id := range failing {
+		switch {
+		case own[id] && tasks.States[id] == "absent":
+			headAbsent = append(headAbsent, id)
+		case own[id]:
+			head = append(head, id)
+		default:
+			tail = append(tail, id)
+		}
+	}
+	return append(append(head, headAbsent...), tail...)
+}
+
+// setCountedNothing records (text != "") or drops one stage's CountedNothing: the
+// sentence, bounded, and the rows a named hint is offered for — the current task's
+// failing rows when the run PRINTED the task list, every failing row on the flat
+// path. A run that printed the flat list (`--checks`, `sboot submit`) still carries
+// the listing (taskListing.flat), and its rows are the lab's: the learner was shown
+// no task to call them "this task's" (fix round 1 of #333, G4687).
+func (s *guidanceState) setCountedNothing(key, text string, failing []string, tasks *taskListing) {
+	old := s.CountedNothing[key]
+	if text == "" {
+		if _, had := s.CountedNothing[key]; had {
+			s.restoreRungs(key, old)
+			delete(s.CountedNothing, key)
+			s.dirty = true
+		}
+		return
+	}
+	rows, task := failing, false
+	if tasks != nil && tasks.Current > 0 && !tasks.flat {
+		own := currentTaskRows(tasks)
+		var mine []string
+		for _, id := range failing {
+			if own[id] {
+				mine = append(mine, id)
+			}
+		}
+		if len(mine) > 0 {
+			rows, task = mine, true
+		}
+	}
+	run := &countedNothingRun{Text: boundCountedNothing(text), Rows: append([]string(nil), rows...), Task: task}
+	if old != nil && old.Text == run.Text && sameStrings(old.Rows, run.Rows) && old.Task == run.Task {
+		return
+	}
+	if old != nil {
+		// Still nothing has counted since the first climb: its "before" is the one kept.
+		run.Before = old.Before
+	}
+	s.CountedNothing[key] = run
+	s.dirty = true
+}
+
+// restoreRungs puts every row climbed while cn stood back where its ladder stood
+// before its first climb (countedNothingRun.Before). Called only when a run COUNTS.
+func (s *guidanceState) restoreRungs(key string, cn *countedNothingRun) {
+	if cn == nil {
+		return
+	}
+	for id, m := range cn.Before {
+		if m == nil {
+			continue
+		}
+		k := key + "/" + id
+		if m.Rung > 0 {
+			s.Rungs[k] = m.Rung
+		} else {
+			delete(s.Rungs, k)
+		}
+		if len(m.Kinds) > 0 {
+			s.RungKinds[k] = append([]string(nil), m.Kinds...)
+		} else {
+			delete(s.RungKinds, k)
+		}
+	}
+}
+
+// recordRun is recordListed for a run the engine graded in `run`, the CLI's run dir
+// (`sboot test`, `sboot submit`): after the record, a run that counted nothing is
+// stamped with the serial log the engine just left there (serialLogStamp), so the
+// bare hint can tell that file from the next run's.
+//
+// ONLY THE RUN THAT WAS RECORDED STAMPS (G4688, sboot-v0.25.0). A run with no check
+// (a build that failed, a refusal) records nothing, so the record is still the
+// earlier run's, and the log is not that run's: it was stamped over with whatever
+// the course's log then held, the next lab's run's included.
+func (s *guidanceState) recordRun(course, stage, run string, checks []localCheck, tasks *taskListing) {
+	if !s.recordListed(course, stage, checks, tasks) {
+		return
+	}
+	cn := s.CountedNothing[course+"/"+stage]
+	if cn == nil {
+		return
+	}
+	if stamp := serialLogStamp(serialLogPath(run)); cn.Log != stamp {
+		cn.Log = stamp
+		s.dirty = true
+	}
+}
+
+// serialLogPath is where the engine saves a run's whole serial under the run dir
+// (grader/cmd/sboot-judge seriallog.go serialLogPath).
+func serialLogPath(run string) string {
+	return filepath.Join(run, "build", "serial.log")
+}
+
+// countedNothingLog is the serial log a bare `sboot hint` points at after a run that
+// counted nothing, spelled as `sboot test` printed it, or "" — the run left none, or
+// the file is no longer the one it left (another run of the course has written it
+// since, or removed it).
+func countedNothingLog(run string, cn *countedNothingRun) string {
+	p := serialLogPath(run)
+	if cn.Log == "" || serialLogStamp(p) != cn.Log {
+		return ""
+	}
+	return runSerialLog(run)
+}
+
+// countedNothingRun is the stage's CountedNothing record, or nil: none, or the stage's
+// last local run produced no verdict (a build that failed since speaks first, and the
+// record is about the run before it).
+func (s *guidanceState) countedNothingRun(course, stage string) *countedNothingRun {
+	if s.lastRunError(course, stage) != "" {
+		return nil
+	}
+	return s.CountedNothing[course+"/"+stage]
+}
+
+// currentTaskRows is the set of rows the listing's current task owns — a `:::done
+// with M` task's are its partner's, the ones the terminal printed as its evidence.
+func currentTaskRows(tasks *taskListing) map[string]bool {
 	own := map[string]bool{}
 	for _, t := range tasks.Tasks {
 		if t.N != tasks.Current {
@@ -581,21 +955,7 @@ func currentTaskFirst(failing []string, tasks *taskListing) []string {
 			own[id] = true
 		}
 	}
-	// Within the head, a row that RAN and failed leads a row whose test does not
-	// exist yet: a bare `sboot hint` then answers the failure with its evidence
-	// rather than the unwritten test with a generic rung.
-	var head, headAbsent, tail []string
-	for _, id := range failing {
-		switch {
-		case own[id] && tasks.States[id] == "absent":
-			headAbsent = append(headAbsent, id)
-		case own[id]:
-			head = append(head, id)
-		default:
-			tail = append(tail, id)
-		}
-	}
-	return append(append(head, headAbsent...), tail...)
+	return own
 }
 
 // maxEvidenceBytes bounds one check's stored observation. The engine already
@@ -644,18 +1004,103 @@ func (s *guidanceState) lastFailed(course, stage string) ([]string, bool) {
 // started, deleting the entry when none were (so a flat verdict, or a run with
 // every row tried, leaves nothing behind).
 func (s *guidanceState) setAbsent(key string, ids []string) {
+	s.setIDs(s.Absent, key, ids)
+}
+
+// setIDs writes one stage's id list into a per-stage map (Absent, WholeLab),
+// deleting the entry when the list is empty.
+func (s *guidanceState) setIDs(m map[string][]string, key string, ids []string) {
 	if len(ids) == 0 {
-		if _, had := s.Absent[key]; had {
-			delete(s.Absent, key)
+		if _, had := m[key]; had {
+			delete(m, key)
 			s.dirty = true
 		}
 		return
 	}
-	if sameStrings(s.Absent[key], ids) {
+	if sameStrings(m[key], ids) {
 		return
 	}
-	s.Absent[key] = ids
+	m[key] = ids
 	s.dirty = true
+}
+
+// setStubPanic records (named) or drops one stage's StubPanic.
+func (s *guidanceState) setStubPanic(key, text string, named bool) {
+	if !named {
+		if _, had := s.StubPanic[key]; had {
+			delete(s.StubPanic, key)
+			s.dirty = true
+		}
+		return
+	}
+	if old, had := s.StubPanic[key]; had && old == text {
+		return
+	}
+	s.StubPanic[key] = text
+	s.dirty = true
+}
+
+// transcriptMissing reports whether the last graded run of this stage had nothing
+// on the wire: its transcript never arrived, so no row of it says anything about
+// its own code (noCheckTarget). The run's own record (NoTranscript) decides; a run
+// recorded by a CLI before that field keeps the reading it had then — every
+// failing row absent, or the nonce gate's sentence as the bare hint's target's
+// evidence on the flat path.
+func (s *guidanceState) transcriptMissing(course, stage string, failing []string) bool {
+	if missing, known := s.NoTranscript[course+"/"+stage]; known {
+		return missing
+	}
+	return allNotStarted(s, course, stage, failing) ||
+		strings.Contains(s.evidence(course, stage, defaultHintTarget(failing)), noTranscriptMark)
+}
+
+// stubPanic reports whether the last graded run of this stage stopped at a
+// `not yet implemented` panic, and what that panic named.
+func (s *guidanceState) stubPanic(course, stage string) (string, bool) {
+	t, ok := s.StubPanic[course+"/"+stage]
+	return t, ok
+}
+
+// stubPanicRe finds Rust's `todo!()`/`unimplemented!()` panic message in a row's
+// evidence, as the run printed it: `not yet implemented`, then `: <what it
+// names>` when the stub was given a message. The message ends at the line's end,
+// or at the `"` the engine closes a quoted serial line with. What the run
+// PRINTED decides it, never the course or its language.
+var stubPanicRe = regexp.MustCompile(`not yet implemented(?::[ \t]*([^"\r\n]*))?`)
+
+// maxStubPanicRunes bounds the named task as the footer quotes it.
+const maxStubPanicRunes = 160
+
+// stubPanicNamed is what a row's evidence says a `not yet implemented` panic
+// named: (text, true) when the panic is there — text "" when it named nothing —
+// and ("", false) when it is not. The text is the learner's own kernel's output,
+// so it is cleaned before it is ever printed: control characters dropped, the
+// trailing full stop the engine's sentence adds trimmed, and the length bounded.
+func stubPanicNamed(evidence string) (string, bool) {
+	m := stubPanicRe.FindStringSubmatch(evidence)
+	if m == nil {
+		return "", false
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range m[1] {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if n == maxStubPanicRunes {
+			b.WriteString("…")
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimRight(strings.TrimSpace(b.String()), "."), true
+}
+
+// wholeLab reports whether the last listed run of this stage listed the check as a
+// whole-lab row (WholeLab).
+func (s *guidanceState) wholeLab(course, stage, checkID string) bool {
+	return containsString(s.WholeLab[course+"/"+stage], checkID)
 }
 
 // notStarted reports whether the last graded run of this stage read the check as
@@ -705,6 +1150,13 @@ func (s *guidanceState) hasLocalWork(course, stage string) bool {
 // evidence of being stuck, only of being blocked.
 func (s *guidanceState) noteRunError(course, stage string, res graderRun) {
 	switch {
+	case res.launchFailed && errors.As(res.launchErr, new(*tempFolderError)):
+		// Nothing to install: `sboot hint` answers "engine" with "it printed why, and what to do
+		// next", which is so here too (G7174, G7992).
+		s.setRunError(course, stage, "engine")
+		s.setBuildOut(course, stage, "")
+		s.clearBuildHint(course, stage)
+		s.setBlocked(course, stage)
 	case res.launchFailed:
 		reason := "toolchain"
 		if tool := missingTool(res.launchErr); tool != "" {
@@ -717,6 +1169,14 @@ func (s *guidanceState) noteRunError(course, stage string, res graderRun) {
 		s.setRunError(course, stage, "build")
 		s.setBuildOut(course, stage, res.buildOut)
 		s.setBlocked(course, stage)
+	case res.cargoRejected:
+		// The engine refused at resolve and said, by its record, that cargo rejected
+		// the learner's Cargo.toml, so the build could not have run (G4098). That is the
+		// learner's build, and `sboot hint` answers it with the build ladder over
+		// cargo's lines, as a compile error. Every other refusal stays "engine" (G238).
+		s.setRunError(course, stage, "build")
+		s.setBuildOut(course, stage, res.buildOut)
+		s.setBlocked(course, stage)
 	case res.engineRefused:
 		// The engine refused the lab (G238). BEFORE wave 2 this fell through the
 		// switch, so the note kept the reason of an OLDER run and `sboot hint`
@@ -725,8 +1185,11 @@ func (s *guidanceState) noteRunError(course, stage string, res graderRun) {
 		// never ran, and a refusal at grade time means it succeeded — either way
 		// the last build log is not evidence about this run, and leaving it would
 		// let the linker classifier fire on text from a different failure.
+		//
+		// Since B330 the same key holds, for a refusal, its lines that name a Cargo.toml in a
+		// folder of hers, and nothing for any other; `sboot hint` asks only whether there are any.
 		s.setRunError(course, stage, "engine")
-		s.setBuildOut(course, stage, "")
+		s.setBuildOut(course, stage, res.refusedManifests)
 		s.clearBuildHint(course, stage)
 		s.setBlocked(course, stage)
 	case res.graded():
@@ -737,7 +1200,30 @@ func (s *guidanceState) noteRunError(course, stage string, res graderRun) {
 		// a new stall and starts at the top.
 		s.clearBuildHint(course, stage)
 		s.clearBlocked(course)
+	default:
+		return // this run changed no reason, so what is recorded beside it stands
 	}
+	s.setDownloadFailed(course, stage, res.downloadFailed)
+}
+
+// setDownloadFailed records or drops one stage's DownloadFailed.
+func (s *guidanceState) setDownloadFailed(course, stage string, failed bool) {
+	k := course + "/" + stage
+	if s.DownloadFailed[k] == failed {
+		return
+	}
+	if failed {
+		s.DownloadFailed[k] = true
+	} else {
+		delete(s.DownloadFailed, k)
+	}
+	s.dirty = true
+}
+
+// downloadFailed reports whether the run lastRunError speaks of stopped at a failed
+// download.
+func (s *guidanceState) downloadFailed(course, stage string) bool {
+	return s.DownloadFailed[course+"/"+stage]
 }
 
 // maxBuildOutBytes bounds one blocked run's recorded build output. buildlog.go
@@ -919,6 +1405,15 @@ func (s *guidanceState) isVerified(course, stage string) bool {
 	return false
 }
 
+// labPassed reports whether this machine's cached progress holds a server pass on this
+// stage: submitted, or Completed. What it does not know reads as not passed.
+func (s *guidanceState) labPassed(course, stage string) bool {
+	if cs := s.Sync[course]; cs != nil && cs.Submitted[stage] != nil {
+		return true
+	}
+	return s.isVerified(course, stage)
+}
+
 // setSync replaces one course's cached server progress after a successful fetch.
 func (s *guidanceState) setSync(course string, sync *courseSync) {
 	s.Sync[course] = sync
@@ -981,7 +1476,7 @@ func (s *guidanceState) mergeSync(course string, fresh *courseSync, handle strin
 }
 
 // markSubmitted records a passing official grade that is not yet Completed — called
-// by `sboot submit` on a pass with a review URL, so the next bare `sboot` (offline
+// by `sboot submit` on every pass, so the next bare `sboot` (offline
 // included) names Complete instead of the submit that just ran (G994). The next
 // online answer that carries `passed_submissions` replaces it.
 func (s *guidanceState) markSubmitted(course, stage, score, url string) {
@@ -997,21 +1492,6 @@ func (s *guidanceState) markSubmitted(course, stage, score, url string) {
 	s.dirty = true
 }
 
-// markVerified folds one freshly verified stage into the cache — called when a
-// submit just passed, so the next offline status does not un-verify it.
-func (s *guidanceState) markVerified(course, stage, score string) {
-	cs := s.Sync[course]
-	if cs == nil {
-		cs = &courseSync{Verified: map[string]string{}}
-		s.Sync[course] = cs
-	}
-	if cs.Verified == nil {
-		cs.Verified = map[string]string{}
-	}
-	cs.Verified[stage] = score
-	s.dirty = true
-}
-
 // setCatalog replaces the cached catalog after a successful fetch.
 func (s *guidanceState) setCatalog(c *catalogCache) {
 	s.Catalog = c
@@ -1019,13 +1499,40 @@ func (s *guidanceState) setCatalog(c *catalogCache) {
 }
 
 // bumpRung climbs one rung of the hint ladder for a check and returns the rung
-// just earned (1-based). Monotonic; see the Rungs field for why there is no
-// reset.
+// just earned (1-based). Monotonic (see the Rungs field), except that a kind of
+// failure this check has not shown before starts it again, once (RungKinds,
+// D-LINUX-6). While the lab's last run counted nothing, the first climb of a row
+// first notes where its ladder stood, so the next run that counts can put it back
+// (countedNothingRun.Before, G4314).
 func (s *guidanceState) bumpRung(course, stage, checkID string) int {
 	k := stateKey(course, stage, checkID)
+	if cn := s.CountedNothing[course+"/"+stage]; cn != nil {
+		if _, noted := cn.Before[checkID]; !noted {
+			if cn.Before == nil {
+				cn.Before = map[string]*rungMark{}
+			}
+			cn.Before[checkID] = &rungMark{Rung: s.Rungs[k], Kinds: append([]string(nil), s.RungKinds[k]...)}
+		}
+	}
+	if kind := failureKind(s.evidence(course, stage, checkID)); kind != "" && !containsString(s.RungKinds[k], kind) {
+		if len(s.RungKinds[k]) > 0 {
+			s.Rungs[k] = 0
+		}
+		s.RungKinds[k] = append(s.RungKinds[k], kind)
+	}
 	s.Rungs[k]++
 	s.dirty = true
 	return s.Rungs[k]
+}
+
+// peekRung is the rung an ask that spends nothing serves: the highest rung this
+// check has revealed, or rung 1 on a check that has revealed none (D-13 (a): a
+// not-started row, G2852). It never writes the marker.
+func (s *guidanceState) peekRung(course, stage, checkID string) int {
+	if r := s.Rungs[stateKey(course, stage, checkID)]; r > 0 {
+		return r
+	}
+	return 1
 }
 
 func sameStrings(a, b []string) bool {

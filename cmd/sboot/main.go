@@ -2,8 +2,7 @@
 //
 //	sboot test [stage]    practice — builds locally, then execs the grading engine
 //	                    (grade.go) against the published checks; fast,
-//	                    offline-friendly, recorded as a practice run, never
-//	                    completes a stage.
+//	                    recorded as a practice run, never completes a stage.
 //	sboot submit [stage]  official — gates on a local run, then uploads that run's
 //	                    capture and the os/ source tree; the platform judges the
 //	                    capture against the full private rubric, inside the request
@@ -55,21 +54,27 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Where the CLI talks to unless SBOOT_API_URL says otherwise.
@@ -264,11 +269,22 @@ func resolveGradedStage(r repo, ga *gradedArgs, verb string, onFrontier func(*fr
 	}
 	ga.defaulted = true
 	st := loadState()
-	lab, fr, _, err := currentLab(st, r.course)
+	lab, fr, src, err := currentLab(st, r.course)
 	saveQuietly(st)
 	if err != nil {
+		// A bare hint after a build that died, where the current lab cannot be known
+		// (offline with no progress cached, or no lab list): the dead build's lab, as
+		// hint answered before it synced first (D-WIN-4, G142; G4638). Nothing synced,
+		// so nothing can have dropped the run.
+		if verb == "hint" {
+			if b := st.blockedStage(r.course); b != "" {
+				ga.lastRun = true
+				return b
+			}
+		}
 		fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
-		fmt.Fprintf(os.Stderr, "sboot: name the lab instead: `sboot %s <stage>` — or reconnect (`sboot login`) and retry.\n", verb)
+		// Whatever the reason: a refusal, no network, SBOOT_OFFLINE (G6993).
+		fmt.Fprintf(os.Stderr, "sboot: name the lab instead: `sboot %s <stage>`. Or run `sboot whoami`: it shows whether you are signed in and the platform answers.\n", verb)
 		exitWith(2)
 	}
 	// BARE `sboot test` AND `sboot hint` FOLLOW THIS MACHINE'S LAST RUN THAT DID
@@ -301,6 +317,11 @@ func resolveGradedStage(r repo, ga *gradedArgs, verb string, onFrontier func(*fr
 	if fr != nil {
 		// Every live lab is verified and nothing on this machine is unfinished:
 		// the frontier's own answer (D-MACOS-5 / D-WIN-6 put the red lab above).
+		// The list is old when it could not be asked for again, or when her progress was not answered
+		// either and this run did not have it from the platform (G6999).
+		if _, fetched := fetchedManifest[r.course]; labListOld[r.course] || src != "server" && !fetched {
+			fmt.Fprintln(os.Stderr, "sboot: this goes by the lab list as of last sync.")
+		}
 		exitWith(onFrontier(fr))
 	}
 	return lab.Stage
@@ -336,12 +357,15 @@ func resolveGradedStage(r repo, ga *gradedArgs, verb string, onFrontier func(*fr
 // would otherwise answer every bare hint on lab 04 (skeptic, 2026-09-23 —
 // measured), and the sync that first shows 03 verified drops it (state.go
 // forgetRunsVerifiedSince). A local passing submit clears the red itself.
+//
+// THE SAME LAB A BARE `sboot test` TAKES (G4638, sboot-v0.25.0). Until then a blocked run
+// was read here, before resolveGradedStage synced, so after a build that died on a lab
+// the account then recorded complete elsewhere, bare hint answered the dead build's lab
+// while bare test (whose sync drops that run, forgetRunsVerifiedSince) took the current
+// one. The blocked run now goes through the same rule as test (state.go unfinishedRun
+// reads it first), which still puts it before the frontier; only where the current lab
+// cannot be known at all does hint fall back to it unsynced (resolveGradedStage).
 func hintStage(r repo, ga *gradedArgs) string {
-	if ga.stage == "" {
-		if blocked := loadState().blockedStage(r.course); blocked != "" {
-			ga.stage, ga.defaulted = blocked, true
-		}
-	}
 	return resolveGradedStage(r, ga, "hint", func(fr *frontierInfo) int {
 		fmt.Println("all live labs are verified — nothing to hint. Nice work.")
 		return 0
@@ -480,7 +504,17 @@ func main() {
 	// affected (`·`, `▸`) are on the very first screen (console_windows.go, D-WIN-3).
 	// A no-op everywhere else.
 	enableUTF8Console()
-
+	// With CDPATH exported from her shell, `cd` in a script may enter another folder of the same
+	// name, and it prints the folder it entered: a course's build script that reads what follows a
+	// `cd` then stops on right code (G7276). Here and not in buildEnv: the engine is started with no
+	// environment of its own (grade.go), so it has ours, and its ordinary [[run]] steps have the engine's.
+	os.Unsetenv("CDPATH")
+	// A relative TMPDIR is another folder for each program that reads it from its own, so right code did not
+	// build, or its run's record went astray (G7309). Without it all of them use the system's own. Not made
+	// absolute: that would make a folder in her project, one named `~` for `TMPDIR="~/tmp"`.
+	if tmp := os.Getenv("TMPDIR"); hostOS != "windows" && tmp != "" && !filepath.IsAbs(tmp) {
+		os.Unsetenv("TMPDIR")
+	}
 	args := os.Args[1:]
 	if next, found := stripFlag(args, "--no-color"); found {
 		noColorFlag = true
@@ -494,9 +528,11 @@ func main() {
 	// Bare `sboot` is the orientation screen — where am I, what's next, how —
 	// exit 0 (§11.b). Usage lives in `sboot help`.
 	if len(args) == 0 {
+		bringsLab = "status"
 		exitWith(runStatus(false))
 	}
 	if len(args) == 1 && args[0] == "--json" {
+		bringsLab = "status"
 		exitWith(runStatus(true))
 	}
 	if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
@@ -506,6 +542,17 @@ func main() {
 
 	cmd, rest := args[0], args[1:]
 	var ga gradedArgs
+
+	// Retired in sboot-v0.25.0 (Puneet, 2026-12-22; G5182). It answers, whatever its arguments,
+	// because older messages and pages go on naming it. Not in the switch: no list offers it.
+	if cmd == "fetch" {
+		fmt.Fprintln(os.Stderr, "sboot: `sboot fetch` is gone. `sboot test` downloads a lab's tests by itself: run that instead.")
+		exitWith(2)
+	}
+
+	if bringing[cmd] {
+		bringsLab = cmd
+	}
 
 	switch cmd {
 	case "version":
@@ -565,14 +612,6 @@ func main() {
 		parseCommon(cmd, rest, 0, &ga)
 		exitWith(runWhere())
 
-	case "fetch":
-		pos := parseCommon(cmd, rest, 1, &ga)
-		course := ""
-		if len(pos) == 1 {
-			course = pos[0]
-		}
-		exitWith(runFetch(course))
-
 	case "debug":
 		// Wraps the course grader's own `debug` (the workspace split moved xtask/
 		// out of the learner's repo, so `cargo xtask debug` is inert there).
@@ -587,6 +626,19 @@ func main() {
 		})
 		gradedHeader("debugging", r.course, stage, "debug", ga)
 		exitWith(runDebug(r, stage))
+
+	case "run":
+		// `sboot run [<lab>]` (run.go): no flags of its own — parseCommon refuses
+		// --json and --checks for every verb but test/submit — and no header: the
+		// course's command prints the run's banner.
+		pos := parseCommon(cmd, rest, 1, &ga)
+		stage := ""
+		if len(pos) == 1 {
+			stage = pos[0]
+		}
+		writesNoState = true
+		r := requireRepo("run")
+		exitWith(runRun(r, stage))
 
 	case "hint":
 		// Two optional positionals: [stage] [check]. A stage always leads with
@@ -701,15 +753,15 @@ func startNoArg() int {
 // prepare resolves everything a local grading run needs: the lab's tests and the
 // grading engine from the cache, staged next to the learner's os/ tree.
 //
-// This is where the entitlement check happens, and it happens exactly once — on the
-// FETCH. `sboot test` needs the cache, and the cache only ever arrives through an
+// This is where the entitlement check happens, on the FETCH and in planStops (cache.go, P174):
+// where the platform can be asked, a lab the plan holds shut stops here. `sboot test` needs the cache, and the cache only ever arrives through an
 // authenticated, entitlement-checked download, so someone who never signed in has no
-// tests and nothing to run. There is deliberately no periodic re-validation: a
+// tests and nothing to run. There is deliberately no re-validation that can fail closed: a
 // cached lab must keep grading with no network at all (architecture.md), and a
 // client-owned re-check would bake a policy decision into a binary we cannot recall
 // while catching only honest, well-connected people
 // (the workspace-split design "Entitlement: a server-issued grant").
-func prepare(r repo, stage string) string {
+func prepare(r repo, stage, verb string) string {
 	s, err := ensureSpec(r.course, stage)
 	// A course that runs inside WSL2 stops every command that builds on native
 	// Windows — test, submit, hint, debug — HERE, before the build and so in place
@@ -722,10 +774,14 @@ func prepare(r repo, stage string) string {
 		reportWSL2(os.Stderr, r.course, "nothing was built")
 		exitWith(2)
 	}
+	if planStops(r, stage, verb, err) {
+		exitWith(2)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
 		exitWith(2)
 	}
+	nameExtras(s, stage)
 	run, err := stageRun(s, r)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
@@ -750,6 +806,10 @@ func runTest(r repo, stage string, ga gradedArgs) {
 // run, the ladder bookkeeping and the L2a "graded nothing" rule.
 func runTestCode(r repo, stage string, ga gradedArgs) int {
 	gradedHeader("grading", r.course, stage, "test", ga)
+	// Before the state is loaded: a run that waits must read what the one before it wrote.
+	run, err := workDir(r.course, r.dir)
+	holdProject(run, err, "test")
+	defer releaseProject()
 	// Where this course's work is, recorded on every test (resume.go): the
 	// command a learner runs most is what keeps the record current for a workspace
 	// made by an older CLI or moved since. And a starter graded against a later
@@ -763,7 +823,12 @@ func runTestCode(r repo, stage string, ga gradedArgs) int {
 	st.recordWorkspace(r.course, r.dir, origin)
 	freshScaffoldNote(os.Stderr, st, r)
 	saveQuietly(st)
-	run := prepare(r, stage)
+	run = prepare(r, stage, "test")
+	st = loadState() // again: the answer about the plan is in it (askLocks)
+	noteRan(r.course, stage)
+	if !toolchainHere(run) {
+		return 2
+	}
 
 	// Failure guidance: read the per-check consecutive-failure counters BEFORE
 	// grading, so we can tell the grader which checks have earned the Layer 2
@@ -773,7 +838,11 @@ func runTestCode(r repo, stage string, ga gradedArgs) int {
 	// and --json ask for the flat list (the JSON verdict is per check already).
 	tasksMode = !ga.checks && !ga.jsonOut
 	res := runGrader(run, r.course, stage, st.tierSpec(r.course, stage), "", r.tree)
+	tidyAfter = &r
 	tasksMode = false
+	if projectLost() {
+		return 2
+	}
 	// Recorded BEFORE the launch-failure exit, because a run that never reached a
 	// check is exactly the run `sboot hint` had nothing to say about (F00-5).
 	st.noteRunError(r.course, stage, res)
@@ -782,7 +851,7 @@ func runTestCode(r repo, stage string, ga gradedArgs) int {
 		reportGraderMissing(r, res.launchErr)
 		return 2
 	}
-	st.recordListed(r.course, stage, res.checks, res.tasks)
+	st.recordRun(r.course, stage, run, res.checks, res.tasks)
 	st.recordScore(r.course, stage, res.score, res.max)
 	if err := st.save(); err != nil {
 		debugf("could not save guidance state: %v", err)
@@ -808,7 +877,14 @@ func runTestCode(r repo, stage string, ga gradedArgs) int {
 			reportPracticeFailure(err)
 		}
 	}
-	if res.exitCode != 0 {
+	if res.downloadFailed {
+		// The command to run again, and no "stuck?": there is no error of theirs to
+		// be stuck on (sprint 23 #348).
+		fmt.Fprintln(os.Stderr, downloadRetryLine("test", stage))
+	} else if res.exitCode != 0 {
+		if note := leftOutNote(r, run, stage, res.buildFailed); note != "" {
+			fmt.Fprintln(os.Stderr, "sboot: note: "+note)
+		}
 		// The stuck deep link (§11.i): the free ladder in the terminal, the
 		// explain chat on the page — never a terminal AI command.
 		p := painter(os.Stderr)
@@ -820,15 +896,18 @@ func runTestCode(r repo, stage string, ga gradedArgs) int {
 
 // stageStuckURL is the lab page's Stuck? anchor — where the ladder's web mirror
 // and the metered explain chat live (§11.i).
-func stageStuckURL(course, stage string) string {
-	return fmt.Sprintf("%s/courses/%s/stages/%s#stuck", siteURL(), course, stage)
+func stageStuckURL(course, stage string) string { return labPageURL(course, stage) + "#stuck" }
+
+// labPageURL is the lab page itself, with no part of it named.
+func labPageURL(course, stage string) string {
+	return fmt.Sprintf("%s/courses/%s/stages/%s", siteURL(), course, stage)
 }
 
 // gradeOnLabPage is where a submit that lost its answer sends the learner: the
 // lab page's Code Review tab, which holds the grade. Not stageStuckURL — since D5
 // `#stuck` opens the Guru chat, which is help, not the grade (G604).
 func gradeOnLabPage(course, stage string) string {
-	return fmt.Sprintf("your lab page shows the grade: %s/courses/%s/stages/%s#review", siteURL(), course, stage)
+	return "your lab page shows the grade: " + labPageURL(course, stage) + "#review"
 }
 
 // printVerdictJSON is `--json`'s verdict object (§12.2 rule 6), on stdout.
@@ -864,9 +943,32 @@ func printVerdictJSON(command, course, stage string, res graderRun) {
 // this is an interactive, long-running foreground process, not something to buffer and
 // report on. There is no verdict here and nothing is recorded.
 func runDebug(r repo, stage string) int {
-	run := prepare(r, stage)
+	run, err := workDir(r.course, r.dir)
+	holdProject(run, err, "debug")
+	run = prepare(r, stage, "debug")
+	noteRan(r.course, stage)
+	if !toolchainHere(run) {
+		return 2
+	}
+	// A course whose manifest names the engine for `debug` (kernel-in-c, which has
+	// no xtask; sprint 19 #293) boots through it, on the engine's own QEMU line plus
+	// `-gdb tcp:127.0.0.1:1234 -S` (grader/personrun.go Debug; run.go bootThroughEngine;
+	// the loopback bind is sprint 19 Decision B23). Every other
+	// course runs its xtask's `debug` as before (kernel-in-rust, G2645).
+	if m, ok := cachedManifest(r.course); ok && namesEngine(m.Debug) {
+		engine, err := judgeBinary(r.course)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
+			return 2
+		}
+		lg, code := resolveForBoot(r, run, engine, stage)
+		if code != 0 {
+			return code
+		}
+		return bootThroughEngine(r, run, engine, stage, lg, m.Debug, "debug")
+	}
 	cmd := exec.Command("cargo", "xtask", "debug", stage)
-	cmd.Dir = run
+	cmd.Dir, cmd.Env = run, buildEnv()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
@@ -898,10 +1000,18 @@ func reportPracticeFailure(err error) {
 		fmt.Fprintln(os.Stderr, "\nsboot: SBOOT_OFFLINE is set, so this practice run was NOT recorded — that's fine, it's practice.")
 		return
 	}
+	if errors.Is(err, errPracticeSignedOut) {
+		sayNotSignedIn("stayed on your machine")
+		return
+	}
 	var ae *apiError
 	if errors.As(err, &ae) {
 		switch ae.status {
 		case http.StatusForbidden:
+			if planWord(ae.lock) { // she may have completed it: "not open yet" is false then
+				fmt.Fprintf(os.Stderr, "\nsboot: this practice run was not recorded: %s\n", serverMessage(ae.msg))
+				return
+			}
 			fmt.Fprintf(os.Stderr, "\nsboot: this lab is not open to you yet: %s\n", serverMessage(ae.msg))
 			fmt.Fprintf(os.Stderr, "sboot: nothing is wrong with your setup — open %s to unlock it.\n", apiURL())
 			return
@@ -911,16 +1021,14 @@ func reportPracticeFailure(err error) {
 			// learner who never logged in must not have a green run closed by a
 			// three-line credentials error that reads as "your run did not count"
 			// (dogfood F00-8). resolveToken's "dev" source is exactly "nothing is
-			// configured here": one dim line, and what it would buy them.
+			// configured here": one dim line, and what it would buy them. The run WAS
+			// sent (to a platform she named), so the line may not say it stayed (G6920).
 			if _, source := resolveToken(); source == "dev" {
-				p := painter(os.Stderr)
-				fmt.Fprintf(os.Stderr, "%s\n", p(ansiDim,
-					"not signed in, so this run stayed on your machine — `sboot login` to keep it on your dashboard."))
+				sayNotSignedIn("was not recorded")
 				return
 			}
 			fmt.Fprintf(os.Stderr, "\nsboot: the platform did not accept your token: %s\n", serverMessage(ae.msg))
-			fmt.Fprintf(os.Stderr, "sboot: reconnect with `sboot login`, or paste a fresh token from\n")
-			fmt.Fprintf(os.Stderr, "sboot:   %s/account   into SBOOT_TOKEN.\n", siteURL())
+			sayTokenWay("reconnect")
 			return
 		case http.StatusTooManyRequests:
 			// Ledger C8b: the platform answered, so "could not reach" sent a learner
@@ -942,11 +1050,23 @@ func reportPracticeFailure(err error) {
 	fmt.Fprintln(os.Stderr, "sboot: your practice run was NOT recorded — that's fine, it's practice.")
 }
 
+// sayNotSignedIn is the one line under a run nobody is signed in for. What became of the run is the
+// caller's to say: "stayed on your machine" only when it was not sent.
+func sayNotSignedIn(run string) {
+	fmt.Fprintf(os.Stderr, "%s\n", painter(os.Stderr)(ansiDim,
+		"not signed in, so this run "+run+" — `sboot login` and your next runs are saved to your account."))
+}
+
 // reportGraderMissing explains a grader that never started, as opposed to one that
 // ran and failed the code. Shared by `sboot test` and `sboot submit` — the missing
 // piece is the same one either way, and submit adds the sentence that explains why
 // it needs the same tools practice does.
 func reportGraderMissing(r repo, err error) {
+	var tmp *tempFolderError
+	if errors.As(err, &tmp) {
+		fmt.Fprintf(os.Stderr, "sboot: %v\n", tmp)
+		return
+	}
 	tool := missingTool(err)
 	switch {
 	case tool == "":
@@ -962,7 +1082,7 @@ func reportGraderMissing(r repo, err error) {
 	for _, line := range installHint(tool, rustChannel(r.dir)) {
 		fmt.Fprintf(os.Stderr, "sboot:   %s\n", line)
 	}
-	if tool != "" {
+	if tool != "" && !sentToWSL2(tool) && !isCTool(tool) {
 		// The diagnosis this message does NOT make, and it is the common one on
 		// Windows: the tool IS installed and this shell's PATH predates it
 		// (D-WIN-2 — the lab page says "open a new terminal"; the tool never did).
@@ -986,6 +1106,10 @@ func reportGraderMissing(r repo, err error) {
 func reportSubmitGraderMissing(r repo, stage string, err error) {
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, "sboot: nothing was submitted.")
+	if errors.As(err, new(*tempFolderError)) {
+		reportGraderMissing(r, err) // no tool is missing: its own line has the whole way out
+		return
+	}
 	fmt.Fprintln(os.Stderr, "sboot: `sboot submit` runs `sboot test` on your machine and sends the captured")
 	fmt.Fprintln(os.Stderr, "sboot: result to us for the official grade, so it needs the same tools")
 	fmt.Fprintln(os.Stderr, "sboot: `sboot test` does — and they are not there yet:")
@@ -1048,8 +1172,16 @@ func installHint(tool, channel string) []string {
 	case "nasm":
 		return []string{pkgInstall("nasm")}
 	case "qemu-system-x86_64", "qemu":
+		if sentToWSL2(tool) {
+			return qemuOnWSL2()
+		}
 		return []string{pkgInstall("qemu-system-x86")}
+	case "clang", "ld.lld":
+		return cInstallHint([]string{tool})
 	case "make", "gcc", "cc", "ld":
+		if tool == "make" && hostOS != "windows" { // only a C course's build starts it
+			return cInstallHint([]string{tool})
+		}
 		// The C toolchain has a per-OS explanation, not just a per-OS package name
 		// (a Mac's is Apple's installer, a Windows box's is Microsoft's), so this
 		// case hands over to the file that owns that copy.
@@ -1057,7 +1189,10 @@ func installHint(tool, channel string) []string {
 	case "":
 		return []string{"the course's build needs a working toolchain — check `sboot where`."}
 	default:
-		return []string{pkgInstall(tool)}
+		if line := pkgInstall(tool); line != "" {
+			return []string{line}
+		}
+		return nil
 	}
 }
 
@@ -1065,7 +1200,7 @@ func installHint(tool, channel string) []string {
 //
 // macOS gets Homebrew; Linux asks which package manager is actually on the PATH
 // (toolchain.go) rather than assuming apt, because the PACKAGE NAME differs and
-// not only the command; Windows gets winget.
+// not only the command; Windows gets winget, or a sentence for a package with no known id.
 //
 // The `default` branch used to serve every non-macOS machine on the reasoning that
 // a Fedora learner still reads the package's name. On Windows that produced
@@ -1075,7 +1210,7 @@ func pkgInstall(pkg string) string {
 	switch hostOS {
 	case "darwin":
 		if pkg == "build-essential" {
-			return cltInstallLine // the ONE Command Line Tools line, size and all
+			return cltInstallLine // the ONE Command Line Tools line
 		}
 		return "brew install " + strings.TrimSuffix(pkg, "-system-x86")
 	case "windows":
@@ -1096,9 +1231,21 @@ type apiError struct {
 	// field — which is what makes it safe to branch on: an absent value reads as
 	// "not a rename", the behaviour this binary had before.
 	renamedTo string
+	// Which plan lock a 403 is ("plan", "lapsed"), from the platform's `lock` field; ""
+	// on every other refusal (heardRefusal).
+	lock string
+	// The refusal came with no sentence of the platform's (a proxy's page, `{}`): msg is
+	// fetchManifest's own.
+	noSentence bool
 }
 
-func (e *apiError) Error() string { return fmt.Sprintf("%s (HTTP %d)", e.msg, e.status) }
+func (e *apiError) Error() string {
+	status := fmt.Sprintf("HTTP %d", e.status)
+	if strings.HasPrefix(e.msg, status) { // no sentence came: the message is the status already
+		return e.msg
+	}
+	return e.msg + " (" + status + ")"
+}
 
 // serverMessageMax bounds a platform sentence we re-print. The body fetchManifest
 // reads is capped at 1 MB, and a `msg` anywhere near that is not a sentence.
@@ -1124,10 +1271,13 @@ const serverMessageMax = 300
 // It is the same rule the platform applies to cli.yaml on its way out as a header,
 // and it holds for the same reason: SBOOT_API_URL is env-settable, so "the
 // platform" is not always ours.
-func serverMessage(s string) string {
+func serverMessage(s string) string { return oneLine(s, serverMessageMax) }
+
+// oneLine is s as one line of at most limit characters, without what a terminal obeys.
+func oneLine(s string, limit int) string {
 	// Runes, not bytes: the clamp must not be able to cut a multi-byte character in
 	// half and print a replacement glyph in the middle of the platform's sentence.
-	out := make([]rune, 0, serverMessageMax+1)
+	out := make([]rune, 0, min(len(s), limit)+1)
 	space := false
 	truncated := false
 	for _, r := range s {
@@ -1137,11 +1287,16 @@ func serverMessage(s string) string {
 			space = true
 			continue
 		}
+		// Left out: what a terminal obeys and does not show. An ESC may clear the screen or colour a
+		// line, and a bidi character turns the text after it round. File names come here too.
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			continue
+		}
 		if space && len(out) > 0 {
 			out = append(out, ' ')
 		}
 		space = false
-		if len(out) >= serverMessageMax {
+		if len(out) >= limit {
 			truncated = true
 			break
 		}
@@ -1178,7 +1333,7 @@ func runWhere() int {
 
 	s, ok := cachedSpec(r.course)
 	if !ok {
-		fmt.Printf("tests    (none cached yet — run `sboot fetch`)\n")
+		fmt.Printf("tests    (none here yet: `sboot test` downloads them)\n")
 	} else {
 		labs := s.cachedLabs()
 		fmt.Printf("tests    %s\n", s.labsDir())
@@ -1210,28 +1365,30 @@ func runWhere() int {
 			// looking to an empty spot.
 			fmt.Printf("         └─ where the grader runs: our tests + this course's build\n")
 			fmt.Printf("            tooling, staged beside your %s/.\n", r.treeName())
-			// Say which way os/ got there, because the answer decides where cargo
+			// Say which way os/ got there, because the answer decides where a build
 			// writes and this command's whole job is to answer "where?" honestly.
 			// The symlink is the fast path (edits are picked up with no copy step),
-			// and its cost is that target/ lands in the repo rather than here — which
-			// is what `sboot start`'s .gitignore is for. Claiming "so your repo stays
-			// clean" was the opposite of what the symlink does.
+			// and its cost is that what a build writes there (target/, or a C course's
+			// metal/out/) lands in the repo rather than here; `sboot start`'s .gitignore
+			// covers target/ and build/. Claiming "so your repo stays clean" was the
+			// opposite of what the symlink does.
 			// `os` is the STAGED name for every course (cache.go linkOSTree), so it
 			// is named literally here and the learner's own tree is named beside it —
 			// and SAID to be the grader's fixed name (D-LINUX-11 / D-MACOS-9 / D-WIN-10,
 			// 2026-09-13), because this is the one screen where a `db/` course's
 			// learner meets the word `os/` at all, and unexplained it reads as a leak.
-			if linked, err := os.Readlink(filepath.Join(run, "os")); err == nil && linked == r.osDir() {
+			if linked, err := os.Readlink(filepath.Join(run, "os")); err == nil && (linked == r.osDir() || linked == linkTarget(r)) {
 				if r.treeName() == defaultTree {
 					// An os-tree course: the names coincide, so there is no leak to
 					// explain — "a link named os/ points to your os/" would be a
 					// tautology (skeptic, 2026-09-23).
-					fmt.Printf("            os/ there is a link to your repo's own os/, so cargo's target/ dirs land\n")
+					fmt.Printf("            os/ there is a link to your repo's own os/,\n")
 				} else {
 					fmt.Printf("            a link named os/ (the grader's fixed staging name) points to your %s/,\n", r.treeName())
-					fmt.Printf("            so cargo's target/ dirs land\n")
 				}
-				fmt.Printf("            in your repo — `sboot start`'s .gitignore already covers them.\n")
+				// True in every course, a C one's metal/out/ too, which that .gitignore does not cover (G7273).
+				fmt.Printf("            so anything a build writes in it lands in your repo. The .gitignore from\n")
+				fmt.Printf("            `sboot start` already covers target/ and build/.\n")
 			}
 		}
 	}
@@ -1266,108 +1423,6 @@ func repoStateLines(dir string) []string {
 	return []string{"your code. This is the git repo — " + ours + "."}
 }
 
-// ── fetch: download tests deliberately, rather than as a side effect ─────────────
-//
-// `sboot test` fetches the lab it needs on its own, so this command exists for the one
-// case implicit fetching cannot serve: doing it DELIBERATELY — refreshing a stale spec,
-// or warming the cache before losing your connection.
-//
-// There is no `--all` (removed 2026-07-26). It promised the whole course and delivered
-// the next lab, because it was bounded by sequential unlock rather than entitlement.
-// The lab-boundary trap it was meant to prevent is already covered by the opportunistic
-// prefetch when a lab is completed (cache.go).
-func runFetch(course string) int {
-	if course == "" {
-		// No course named and no workspace: refuse by name, as every verb outside a
-		// workspace does (QA WK1-C-3, G917). This fell back to defaultCourse, the
-		// deprecated os-rust, which no picker has offered since G620.
-		course = os.Getenv("SBOOT_COURSE")
-		if course == "" {
-			course = requireRepo("fetch").course
-		}
-	}
-	s, st, err := ensureSpecStatus(course, "")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
-		return 2
-	}
-	// THE FETCH REPORTS THE FALLBACK (2026-09-04, review finding R-161).
-	//
-	// ensureSpec fails open on purpose — a laptop on a plane keeps grading — and
-	// until today the only trace was a SBOOT_DEBUG-gated debugf line, so `sboot
-	// fetch` printed the version it ALREADY HAD as a success. That turned the one
-	// remedy our own 409 names ("run `sboot fetch <course>` and submit again") into
-	// an unbreakable two-command loop: fetch says fine, submit says stale, forever.
-	//
-	// Only THIS command refuses. `sboot test` and `sboot submit` still fall back
-	// silently, because grading with slightly old tests beats not grading — but a
-	// command whose entire job is the download has to say when the download did not
-	// happen, and exit non-zero so a script notices too.
-	if st.stale(s) {
-		fmt.Fprintf(os.Stderr, "sboot: the tests for %s were NOT updated — still using spec %s.\n", course, s.version)
-		// CLASSIFY BEFORE PRESCRIBING (2026-09-04, wave-B finding #6, over review
-		// finding R-161). This branch used to key on `st.fetched == ""` alone, which
-		// is true of every case where NO MANIFEST WAS READ — and "the platform
-		// answered and refused" is one of those. So a 401 printed "The platform could
-		// not be reached", a 403 printed the plan-upgrade sentence under the same
-		// heading, and both then offered `rm -rf <course cache>` as the remedy.
-		// Following it destroys the only offline copy of that course's tests and
-		// fails identically, leaving `sboot test` with "no tests cached … and the
-		// platform is unreachable". A destructive remedy for a problem it cannot fix
-		// is worse than the bogus success this refusal replaced.
-		//
-		// The classification is STRUCTURAL: *apiError exists precisely to separate
-		// "we got a reply" from "we got nothing" (see its declaration), so nothing
-		// here matches on an error string. And fetchManifest decides that on the
-		// STATUS LINE before it trusts the body (2026-09-04, wave-B finding #1), so
-		// a 401 or 403 delivered as a proxy's HTML page classifies exactly like a
-		// JSON one — which is the likelier production shape of both.
-		var ae *apiError
-		answered := errors.As(st.cause, &ae)
-		// One line, bounded, whatever the platform sent — see serverMessage. The
-		// branches below quote it; nothing below quotes `ae.msg` directly.
-		var said string
-		if answered {
-			said = serverMessage(ae.msg)
-		}
-		switch {
-		case answered && ae.status == http.StatusUnauthorized:
-			fmt.Fprintf(os.Stderr, "  Your login is missing or expired: %s\n"+
-				"    sboot login\n", said)
-		case answered && ae.status == http.StatusForbidden:
-			// The platform's own sentence, because it is the only side that knows
-			// which of the several refusals this is — and the pricing link only when
-			// that sentence has not already given it, so the two do not stutter.
-			fmt.Fprintf(os.Stderr, "  The platform refused: %s\n", said)
-			if !strings.Contains(said, "/pricing") {
-				fmt.Fprintf(os.Stderr, "  If this course needs a plan: %s/pricing\n", siteURL())
-			}
-		case answered:
-			fmt.Fprintf(os.Stderr, "  The platform answered HTTP %d: %s\n", ae.status, said)
-		case st.fetched == "":
-			fmt.Fprintf(os.Stderr, "  The platform could not be reached: %v\n", st.cause)
-		default:
-			fmt.Fprintf(os.Stderr, "  The platform publishes spec %s; the download did not land: %v\n", st.fetched, st.cause)
-		}
-		// "Meanwhile", not "Until it does": with the classification above there are
-		// five possible antecedents and only one of them is a download.
-		fmt.Fprintf(os.Stderr, "  Meanwhile, `sboot test` and `sboot submit` grade against the OLD tests,\n"+
-			"  which is what a \"spec is out of date\" refusal from `sboot submit` is about.\n")
-		// ONLY for a genuine transport or download failure. A half-written cache is
-		// something deleting the cache fixes; a server's answer is not.
-		if dir, dirErr := courseCacheDir(course); dirErr == nil && !answered {
-			fmt.Fprintf(os.Stderr, "  If it keeps failing, delete this course's cache and fetch again:\n"+
-				"    sboot where          # every path this binary uses\n"+
-				"    %s\n"+
-				"    sboot fetch %s\n", removeDirCommand(dir), course)
-		}
-		return 2
-	}
-	fmt.Printf("── %s spec %s: %d lab(s) cached\n   %s\n",
-		course, s.version, len(s.cachedLabs()), s.labsDir())
-	return 0
-}
-
 // One check's verdict, as reported by the local grader's protocol output. `id` is
 // what makes per-check attempt counting possible — and why the counter is keyed on
 // it rather than on `desc`, which is prose and would reset every learner's ladder
@@ -1392,8 +1447,21 @@ type localCheck struct {
 	// which is how the ladder's last line can name the cause this learner's run
 	// points at rather than listing all four. It is NEVER re-rendered: the engine
 	// already printed it, and printing it twice would be a second place for the
-	// never-echo-the-rubric rule to be got wrong.
+	// never-echo-the-rubric rule to be got wrong. ONE EXCEPTION (B115, G4313): a
+	// run-gate sentence on a run that counted nothing (hint.go countedNothing), which
+	// a bare `sboot hint` repeats whole — the gated rows' Layer 0 on a run whose
+	// LBX_GATE record says so (B160), else matched against the old engines' literals.
+	// Layer 0 is always the engine's, never the rubric's: no run-gate sentence carries
+	// rubric text, the learner's own session line the only thing quoted in one.
 	evidence string
+	// gated and gate: the run's LBX_GATE record (grader/protocol.go, B160), copied onto
+	// every check of the run by parseVerdict — gated is whether the engine wrote one,
+	// gate its value ("counted-nothing", "nothing-arrived", or a word a later engine
+	// added). One fact about the run, kept per check so every reader of a run's checks
+	// (state.go recordListed → hint.go countedNothing) has it. An engine from before the
+	// record writes none: gated false, and countedNothing reads the sentences instead.
+	gated bool
+	gate  string
 }
 
 type graderRun struct {
@@ -1414,10 +1482,15 @@ type graderRun struct {
 	// the practice record was still written as 0/0. That defect is now fixed, so the
 	// fact is recorded honestly, at the one place that knows it.
 	buildFailed bool
-	// The task listing the engine wrote beside its verdict when `sboot test` asked
-	// for the task list (grade.go tasksMode): per-check pass/fail/absent and the
-	// current task. Nil for the flat list. Read by the ladder counter (a check that
-	// has not been tried has not failed) and by the bare `sboot hint` target.
+	// Of those builds, one whose tool said on stderr that a DOWNLOAD failed
+	// (buildlog.go downloadFailedMarker): not the learner's errors to fix.
+	downloadFailed bool
+	// The task listing the engine wrote beside its verdict (`--tasks-out`, whenever
+	// the lab's bundle has a task list, on `sboot test` and `sboot submit` alike):
+	// per-check pass/fail/absent and the current task. Nil when the bundle has none;
+	// set with `flat` when the terminal printed the flat list (`--checks`, submit).
+	// Read by the ladder counter (a check that has not been tried has not failed) and
+	// by the bare `sboot hint` target.
 	tasks *taskListing
 	// The engine ran to a VERDICT and this run carries it: a protocol file was read
 	// back and it contained an LBX_SCORE record. False is every other outcome —
@@ -1431,8 +1504,8 @@ type graderRun struct {
 	verdict bool
 	// The grader could not be STARTED (no cargo on PATH, not a staging root) — which
 	// is a different thing from a grader that ran and failed the code, and the two
-	// have different consequences on the submit path: `--force` may proceed past
-	// the second but never silently past the first.
+	// have different consequences on the submit path: `--force` may send a run whose
+	// checks failed, and never one that did not start or did not build.
 	launchFailed bool
 	launchErr    error
 	// What the build itself PRINTED, bounded to its head and tail and stripped of
@@ -1442,6 +1515,10 @@ type graderRun struct {
 	// (2026-09-02 review round; ledger G140/G141). Empty when the build never
 	// started, because there was nothing to print.
 	buildOut string
+	// What a C course's build did not find on this machine (cbuild.go missingCTools).
+	missingTools []string
+	// The clang on this machine failed the course's check of it (cbuild.go failedClang).
+	clangFailed bool
 	// The ENGINE refused this lab and exited >= 2 — it printed a learner-facing
 	// reason on stderr and produced no verdict. The third shape of "nothing was
 	// graded", beside launchFailed and buildFailed, and it became a shape a
@@ -1450,6 +1527,18 @@ type graderRun struct {
 	// ship. Recorded where it is known rather than inferred later from
 	// `exitCode >= 2`, which is also what a plain grade-below-full-marks is not.
 	engineRefused bool
+	// Of those refusals, the one at resolve where cargo itself rejected the
+	// learner's Cargo.toml, as the engine's record says (`refused=cargo-manifest`
+	// on resolve's stdout; grade.go resolveRefusal.refused; G4098): recorded as a
+	// build failure (state.go noteRunError), with the lines the refusal quotes as
+	// buildOut. The run is still a refusal (exit 2, no verdict) everywhere else.
+	cargoRejected bool
+	// The lines of a refusal at resolve that name a Cargo.toml in a folder of hers
+	// (grade.go manifestLines), "" for any other refusal. Kept for `sboot hint` (B330).
+	refusedManifests string
+	// Her source files as they stood when the build began, for a run whose evidence is kept
+	// (`sboot submit`): what goes up must be what ran (G7210).
+	sources map[string][sha256.Size]byte
 }
 
 // graded reports whether the ENGINE PRODUCED A VERDICT for this run — the `verdict`
@@ -1466,7 +1555,14 @@ func (r graderRun) graded() bool { return r.verdict }
 // parseVerdict reads the grader's protocol output (grader.EmitProtocol):
 //
 //	LBX_CHECK\t{PASS|FAIL}\t{points}\t{desc}\t{guidance}\t{id}
+//	LBX_GATE\t{counted-nothing|nothing-arrived|…}   (a run the run gate refused; B160)
 //	LBX_SCORE\t{got}\t{total}
+//
+// LBX_GATE is read since 0.25.0: the first one, its value whatever word it is (field
+// 2, "" when absent; fields after it are a later engine's and ignored), copied onto
+// every check (localCheck.gated, .gate). Every other record this binary does not know
+// is skipped, as before — the rule that let 0.24.0 and older read a protocol that
+// carries LBX_GATE.
 //
 // Fields are append-only, so accept >= 4 and treat 5 and 6 as optional — the same
 // rule (and the same reason) as the server-side parser: a record from a grader
@@ -1484,6 +1580,7 @@ func (r graderRun) graded() bool { return r.verdict }
 // parses to 0/0 and must not be recorded as a score of zero (ledger L2a). The score
 // line is the right anchor because the engine emits exactly one, always, last.
 func parseVerdict(out string) (checks []localCheck, score, max int, ok bool) {
+	gated, gate := false, ""
 	for _, l := range strings.Split(out, "\n") {
 		f := strings.Split(strings.TrimRight(l, "\r"), "\t")
 		switch {
@@ -1497,6 +1594,13 @@ func parseVerdict(out string) (checks []localCheck, score, max int, ok bool) {
 				c.id = f[5]
 			}
 			checks = append(checks, c)
+		case f[0] == "LBX_GATE":
+			if !gated {
+				gated = true
+				if len(f) >= 2 {
+					gate = f[1]
+				}
+			}
 		// >= 3, not == 3: LBX_SCORE is append-only too, and this binary lives on
 		// a machine we cannot patch. A grader that ever appends a fourth field
 		// would make an == 3 parser skip the line entirely and report 0/0 — a
@@ -1506,6 +1610,10 @@ func parseVerdict(out string) (checks []localCheck, score, max int, ok bool) {
 			max, _ = strconv.Atoi(f[2])
 			ok = true
 		}
+	}
+	// After the loop: the engine writes the record after the last LBX_CHECK.
+	for i := range checks {
+		checks[i].gated, checks[i].gate = gated, gate
 	}
 	return
 }
@@ -1529,8 +1637,8 @@ const (
 //
 // Deliberately tolerant of everything else in there: tiers are append-only and a
 // newer engine may pack tags this binary has never heard of, so anything that is
-// not `L0` is skipped rather than mis-read. Nothing here is printed — see
-// localCheck.evidence for the single consumer.
+// not `L0` is skipped rather than mis-read. Nothing here is printed but a run-gate
+// sentence (B115) — see localCheck.evidence for the consumers.
 func layer0(guidance string) string {
 	for _, part := range strings.Split(guidance, guidanceRS) {
 		tag, text, ok := strings.Cut(part, guidanceUS)
@@ -1559,6 +1667,12 @@ func siteURL() string {
 		return defaultSite
 	}
 	return u
+}
+
+// siteHost is siteURL as a sentence names it: "sourceboot.com".
+func siteHost() string {
+	_, host, _ := strings.Cut(siteURL(), "://")
+	return host
 }
 
 // submissionLink is the ONE way a submit verdict points at its own row's page:
@@ -1692,7 +1806,35 @@ func validBypass(v, source string) string {
 func send(c *http.Client, req *http.Request) (*http.Response, error) {
 	resp, err := c.Do(req)
 	noteCLIHeaders(resp)
+	if err == nil && !answeredHere(resp) {
+		strayed = true
+		debugf("%s was answered by another address: %s", req.URL.Path, resp.Request.URL.Host)
+	}
+	platformAnswered = platformAnswered || err == nil && !strayed && resp.StatusCode < 300
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && refusedSignIn(req, resp) {
+		signInEnded = true
+	}
 	return resp, err
+}
+
+// strayed: a request of this process was answered by an address sboot did not ask. From then on this
+// process believes nothing that would take a file, stop a run or be kept: no sign-in ended or noted
+// (auth.go), no lock, no progress, no version removed (G5353). What it asked for is used, as in every
+// earlier release; but a redirect to another name drops the token, so what needs her account is refused.
+var strayed bool
+
+// answeredHere: every hop of a redirect stayed on the scheme, host and port that were asked. The last
+// one is not enough: a token dropped on the way out is not sent again on the way back.
+func answeredHere(resp *http.Response) bool {
+	at := resp.Request
+	for at != nil && at.Response != nil && at.Response.Request != nil {
+		from := at.Response.Request
+		if from.URL.Scheme != at.URL.Scheme || !strings.EqualFold(from.URL.Host, at.URL.Host) {
+			return false
+		}
+		at = from
+	}
+	return true
 }
 
 // exitWith is os.Exit plus the one thing that must happen on EVERY exit path:
@@ -1701,6 +1843,19 @@ func send(c *http.Client, req *http.Request) (*http.Response, error) {
 // paths too — a learner whose run just broke is exactly who most needs to hear
 // "0.3.1 is broken, downgrade".
 func exitWith(code int) {
+	releaseProject()
+	if bringsLab != "" {
+		cmd := bringsLab
+		bringsLab = "" // an exit from in there must not come back
+		bringCurrentLab(cmd)
+	}
+	clearSignedOut()
+	clearShut()
+	if r := tidyAfter; r != nil {
+		tidyAfter = nil
+		tidyCourse(*r)
+		clearShut() // that may have asked, and heard it only now
+	}
 	flushCLINotice()
 	os.Exit(code)
 }
@@ -1753,19 +1908,27 @@ type practiceResp struct {
 	User string `json:"user"`
 	Hint string `json:"hint"`
 	Err  string `json:"error"`
+	Lock string `json:"lock"`
 }
 
 // errPracticeOffline is reportPractice's answer under SBOOT_OFFLINE: the run was
 // not sent, because the learner asked for no network at all.
 var errPracticeOffline = errors.New("SBOOT_OFFLINE is set")
 
+// errPracticeSignedOut is its answer with no sign-in: the run was not sent, so the line that says it
+// stayed on her machine is true (G6885).
+var errPracticeSignedOut = errors.New("not signed in")
+
 func reportPractice(course, stage string, score, max int, passed bool, detail string, checks []localCheck) error {
-	// SBOOT_OFFLINE PROMISES "skip every network call" (`sboot --help`, the manual's
+	// SBOOT_OFFLINE PROMISES "no network call of its own" (`sboot --help`, the manual's
 	// Offline section), and this POST was the one an offline practice run still made
 	// with the platform reachable (ledger L12). Checked here, at the request, rather
 	// than at the call site, so every path that records practice is covered.
 	if offline() {
 		return errPracticeOffline
+	}
+	if nobodyToTell() {
+		return errPracticeSignedOut
 	}
 	// STRUCTURED PER-CHECK RESULTS, BESIDE THE LINES (docs/lab-page-v2.md §5,
 	// 2026-09-30). `detail` stays what every released binary sends — the engine's
@@ -1805,7 +1968,9 @@ func reportPractice(course, stage string, score, max int, passed bool, detail st
 	var r practiceResp
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil || !r.OK {
 		if r.Err != "" {
-			return &apiError{status: resp.StatusCode, msg: r.Err}
+			err := &apiError{status: resp.StatusCode, msg: r.Err, lock: r.Lock}
+			heardRefusal(course, stage, err)
+			return err
 		}
 		return &apiError{status: resp.StatusCode, msg: "unexpected response"}
 	}
@@ -1856,21 +2021,14 @@ func reportPractice(course, stage string, score, max int, passed bool, detail st
 // Gone with the executor (D8 phase 4). An unknown JSON field is ignored, so a
 // platform that still sent one would simply be un-listened-to.
 type submissionResp struct {
-	ID        string `json:"id"`
-	Status    string `json:"status"`
-	Score     *int   `json:"score"`
-	MaxScore  *int   `json:"max_score"`
-	Detail    string `json:"detail"`
-	NextStage *struct {
-		ID    string `json:"id"`
-		Title string `json:"title"`
-		Live  bool   `json:"live"`
-	} `json:"next_stage"`
-	// ADDITIVE (2026-08-17, the flagship bridge — docs/ai-features.md): present
-	// on a pass when the platform created its AI review. Its presence is what
-	// switches the pass print to "Submitted → <url>": the lab is finished on
-	// that page's Complete button now, not by the submit. Absent from an older
-	// platform ⇒ the pre-review verdict print runs unchanged.
+	ID       string `json:"id"`
+	Status   string `json:"status"`
+	Score    *int   `json:"score"`
+	MaxScore *int   `json:"max_score"`
+	Detail   string `json:"detail"`
+	// ADDITIVE (2026-08-17, the flagship bridge — docs/ai-features.md): the submission's page, on a
+	// pass whose review the platform created. Absent, submissionLink builds the same page (G6988).
+	// `next_stage`, which 0.24.0 and older read when it is absent, is not read here.
 	ReviewURL string `json:"review_url"`
 	Err       string `json:"error"`
 }
@@ -1901,7 +2059,7 @@ func tooLargeAnswer(err error) bool {
 }
 
 // runSubmit is a thin wrapper so the body can `return` an exit code and let its
-// defers run — the temp capture file needs cleanup, and `os.Exit` skips defers.
+// defers run — the run's record needs cleanup, and `os.Exit` skips defers.
 func runSubmit(r repo, stage string, ga gradedArgs) {
 	code := submit(r, stage, ga)
 	// The repo nudge (P-21), EVERY passing submit — not once a day. A passing
@@ -1922,9 +2080,8 @@ func reportSubmitAuthFailure(msg string, ran bool) {
 	if msg == "" {
 		msg = "invalid or missing token"
 	}
-	fmt.Fprintf(os.Stderr, "sboot: the platform did not accept your token (401: %s).\n", msg)
-	fmt.Fprintln(os.Stderr, "sboot: reconnect with `sboot login`, or paste a fresh token from")
-	fmt.Fprintf(os.Stderr, "sboot:   %s/account   into SBOOT_TOKEN.\n", siteURL())
+	fmt.Fprintf(os.Stderr, "sboot: the platform did not accept your token (401: %s).\n", serverMessage(msg))
+	sayTokenWay("reconnect")
 	if !ran {
 		fmt.Fprintln(os.Stderr, "sboot: nothing was submitted.")
 		return
@@ -1938,13 +2095,13 @@ func submit(r repo, stage string, ga gradedArgs) int {
 	if line := welcomeAheadLine(loadState(), r, stage, ga.defaulted); line != "" {
 		fmt.Fprintln(os.Stderr, painter(os.Stderr)(ansiDim, line))
 	}
-	// SBOOT_OFFLINE PROMISES "skip every network call", and an official grade is
+	// SBOOT_OFFLINE PROMISES "no network call of its own", and an official grade is
 	// nothing BUT a network call: the product of a submit is the server's verdict.
 	// Until 2026-10-04 (ledger G506, found beside L12) an offline submit with the
 	// platform reachable uploaded and was graded. It now refuses at once, the way
 	// `login` and `whoami` do (auth.go), before a build or a boot is spent on a run
 	// that could only end without a verdict — the local check IS `sboot test`,
-	// which works offline. Exit 2: the fix is on this side.
+	// which needs no platform. Exit 2: the fix is on this side.
 	if offline() {
 		fmt.Fprintln(os.Stderr, "sboot: SBOOT_OFFLINE is set — an official grade needs the platform, so nothing was built or sent.")
 		fmt.Fprintf(os.Stderr, "sboot: `sboot test %s` grades it locally; unset SBOOT_OFFLINE to submit.\n", stage)
@@ -1955,8 +2112,26 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		fmt.Fprintf(os.Stderr, "sboot: no %s/ tree at %s\n", r.treeName(), osDir)
 		return 2
 	}
+	if tooWide(r) {
+		fmt.Fprintf(os.Stderr, "sboot: %s/ is a link to a folder that holds more than your code, so sboot does not send it. Nothing was submitted. Make %s/ a folder with your code in it, then submit again.\n", r.treeName(), r.treeName())
+		return 2
+	}
+	var pipes, left []unsent
+	for _, u := range notPlain(osDir) {
+		if u.mayHang() {
+			pipes = append(pipes, u)
+		} else {
+			left = append(left, u)
+		}
+	}
 	course := r.course
 	jsonMode = ga.jsonOut
+
+	// Before the preflight, whose nonce would age while this waits; until the verdict, whose
+	// record goes into the same saved state.
+	run, err := workDir(course, r.dir)
+	holdProject(run, err, "submit")
+	defer releaseProject()
 
 	// Ask whether this stage is even open to us before spending a build and a boot
 	// on it. Being told "finish the previous lab first" after a two-minute local
@@ -1968,7 +2143,11 @@ func submit(r repo, stage string, ga gradedArgs) int {
 			reportSubmitAuthFailure(ae.msg, false)
 			return 2
 		}
-		fmt.Fprintf(os.Stderr, "sboot: submission rejected: %s\n", ae.Error())
+		heardRefusal(course, stage, ae)
+		if _, shut := planShut[course][stage]; shut && planStops(r, stage, "submit", ae) {
+			return 2
+		}
+		fmt.Fprintf(os.Stderr, "sboot: submission rejected: %s\n", serverMessage(ae.Error()))
 		// The same table as the upload's answer (C6): the platform's refusal()
 		// checks the submit limit on this GET too, so a rate-limited learner meets
 		// the 429 HERE, and it must exit 3 exactly as the POST's would. So does a
@@ -1978,17 +2157,25 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		return platformAnswerCode(ae.status)
 	}
 
+	// Before the build, which may wait on one for ever: nothing said after the run would be seen.
+	for _, line := range unsentNotes(r.treeName(), pipes) {
+		fmt.Fprintln(os.Stderr, "sboot: note: "+line)
+	}
+
 	// The tests and the grader come from the cache; `os/` stays in the repo. Same
 	// staging root `sboot test` uses, so the gate below really is the same run.
-	run := prepare(r, stage)
+	r.copied = map[string][sha256.Size]byte{}
+	run = prepare(r, stage, "submit")
+	noteRan(r.course, stage)
 
 	// ── The gate: one build, one boot, two consumers ───────────────────────────
-	var capturePath string
-	if f, err := os.CreateTemp("", "sboot-capture-*.json"); err == nil {
-		capturePath = f.Name()
-		f.Close()
-		defer os.Remove(capturePath)
-	}
+	capturePath := freshRecord(run)
+	defer func() {
+		// A run that lost the project leaves the file: it may be the other run's by now (G7187).
+		if projectHeld == nil || !projectHeld.lost() {
+			_ = os.Remove(capturePath)
+		}
+	}()
 
 	// "one run", not "one boot": since the command capture (2026-08-13) a course
 	// may have nothing to boot — rust-for-kernels's evidence is `cargo test` — and this
@@ -2011,7 +2198,11 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		freshDefault = previousVerifiedLab(st, course, stage)
 	}
 
-	res := runGraderNonce(run, course, stage, st.tierSpec(course, stage), capturePath, r.tree, nonce)
+	res := runGraderNonce(run, course, stage, st.tierSpec(course, stage), capturePath, r.tree, nonce, r.copied)
+	tidyAfter = &r
+	if projectLost() {
+		return 2
+	}
 
 	// THE LADDER COUNTER (the failure-guidance spec), and the decision behind it.
 	//
@@ -2039,7 +2230,7 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		// path too): a not-started task's rows are left alone, and the failing set
 		// leads with the current task's — the same two corrections `sboot test`
 		// applies, so a run of submits does not undo them.
-		st.recordListed(course, stage, res.checks, res.tasks)
+		st.recordRun(course, stage, run, res.checks, res.tasks)
 		st.noteRunError(course, stage, res)
 		// A submit that graded is a graded run for the red-stage rule too: a
 		// local PASS here is how most red labs turn green (skeptic, 2026-09-23).
@@ -2049,6 +2240,12 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		if err := st.save(); err != nil {
 			debugf("could not save guidance state: %v", err)
 		}
+	}
+
+	// Below the build's output, where she reads it. After a run that failed too: a submit that
+	// builds the upload itself (kernel-in-rust) fails there on the file a link leads to (G5304).
+	for _, line := range unsentNotes(r.treeName(), left) {
+		fmt.Fprintln(os.Stderr, "sboot: note: "+line)
 	}
 
 	switch {
@@ -2062,8 +2259,8 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		// too (submissions/route.ts), and refusing here saves the round trip and gives
 		// a message that can actually name the missing tool.
 		//
-		// `--force` keeps its real meanings: a local run that FAILED can still be
-		// submitted (below), for a learner who disputes the local verdict or wants the
+		// `--force` keeps its real meanings: a local run whose CHECKS failed can still
+		// be submitted (below), for a learner who disputes the local verdict or wants the
 		// failure on the record. What it can no longer do is submit without one.
 		reportSubmitGraderMissing(r, stage, res.launchErr)
 		return 2
@@ -2074,8 +2271,13 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		// send: there is no result to upload.
 		fmt.Fprintln(os.Stderr, "\n── not submitted: the grading engine refused this run (its reason is above), so there is no local result to send.")
 		return 2
+	case res.buildFailed && force:
+		// Nothing ran, so there is no capture for --force to send, and the platform
+		// refuses a submission without one: her source would leave for nothing (G6980).
+		reportGateFailure(stage, freshDefault, res, true)
+		return 2
 	case res.exitCode != 0 && !force:
-		reportGateFailure(stage, freshDefault, res)
+		reportGateFailure(stage, freshDefault, res, false)
 		return 1
 	case res.exitCode != 0:
 		fmt.Fprintf(os.Stderr, "\n── local check FAILED (%s) — submitting anyway (--force)\n", scoreText(res))
@@ -2084,9 +2286,21 @@ func submit(r repo, stage string, ga gradedArgs) int {
 	}
 
 	fmt.Fprintf(os.Stderr, "── packaging %s/ (source only)\n", r.treeName())
-	archive, err := tarGzDir(osDir)
+	archive, packed, err := packTree(osDir, filepath.Separator)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "sboot: package: %v\n", err)
+		// Our own error, so whole: a long path stands before the reason.
+		fmt.Fprintf(os.Stderr, "sboot: package: %s\n", oneLine(err.Error(), len(err.Error())))
+		return 2
+	}
+	if len(packed) == 0 {
+		fmt.Fprintf(os.Stderr, "sboot: there are no files to send in %s/. Nothing was submitted. Put your code there as files, not links, then submit again.\n", r.treeName())
+		return 2
+	}
+
+	// Compared with the packed bytes, not with a second reading of the folder. An edit saved from
+	// here on changes neither the grade nor what is sent.
+	if name := changedSince(res.sources, packed); name != "" {
+		fmt.Fprintf(os.Stderr, "sboot: %s/%s changed while sboot was running, so the result is not for the code you have now. Nothing was submitted. Save your files and run `sboot submit %s` again. If this happens again, your own build or test may be writing that file; if so, have it write to a `target/` folder instead.\n", r.treeName(), serverMessage(name), cmp.Or(labNumber(stage), stage))
 		return 2
 	}
 
@@ -2095,9 +2309,23 @@ func submit(r repo, stage string, ga gradedArgs) int {
 	// server judges THOSE bytes against the private rubric — so it travels with the
 	// submission rather than chasing it afterwards under a nonce. The source goes
 	// too, unchanged: 66 of the rubric's checks are read from it.
-	body, contentType, err := submitBody(archive, readCapture(capturePath))
+	//
+	// Without it nothing is sent, --force or not: the platform refuses such an upload, and its answer sent
+	// her to `sboot test`, which passed each time (G7187).
+	capture := readRecord(capturePath)
+	// Asked after the read, not before: another run takes the project before it writes a record, so if
+	// these bytes are another run's, the project is lost by now. And before `capture == nil`: that line
+	// would blame her disk for a record the other run removed.
+	if projectLost() {
+		return 2
+	}
+	if capture == nil {
+		fmt.Fprintf(os.Stderr, noRecordOfTheRun, nearestFolder(filepath.Dir(recordPath(run))))
+		return 2
+	}
+	body, contentType, err := submitBody(archive, capture)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "sboot: package: %v\n", err)
+		fmt.Fprintf(os.Stderr, "sboot: package: %s\n", serverMessage(err.Error()))
 		return 2
 	}
 
@@ -2161,6 +2389,10 @@ func submit(r repo, stage string, ga gradedArgs) int {
 			raw, respErr = io.ReadAll(io.LimitReader(resp.Body, uploadAnswerMax+1))
 			resp.Body.Close()
 			switch {
+			case resp.StatusCode == http.StatusRequestEntityTooLarge:
+				// The status is the answer. The body may be anything, from us or from
+				// the host's edge, whole or cut off (reportTooLarge).
+				respErr = nil
 			case respErr == nil && len(raw) > uploadAnswerMax:
 				// Named, rather than a decode error that reads as a broken platform.
 				respErr = fmt.Errorf("the platform's answer is larger than %d bytes", uploadAnswerMax)
@@ -2224,7 +2456,7 @@ func submit(r repo, stage string, ga gradedArgs) int {
 	}
 	var created submissionResp
 	err = json.Unmarshal(raw, &created)
-	if err != nil || created.ID == "" {
+	if err != nil || created.ID == "" || resp.StatusCode == http.StatusRequestEntityTooLarge {
 		failed := resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented
 		unreadable := false
 		switch {
@@ -2232,6 +2464,9 @@ func submit(r repo, stage string, ga gradedArgs) int {
 			reportSubmitAuthFailure(created.Err, true)
 		case failed && created.Err != "":
 			fmt.Fprintf(os.Stderr, "sboot: the platform failed: %s (HTTP %d)\n", serverMessage(created.Err), resp.StatusCode)
+		case resp.StatusCode == http.StatusRequestEntityTooLarge:
+			unreadable = serverMessage(created.Err) == ""
+			reportTooLarge(r, stage, created.Err, len(archive), len(capture))
 		case created.Err != "":
 			fmt.Fprintf(os.Stderr, "sboot: submission rejected: %s (HTTP %d)\n", serverMessage(created.Err), resp.StatusCode)
 		default:
@@ -2248,8 +2483,8 @@ func submit(r repo, stage string, ga gradedArgs) int {
 			fmt.Fprintf(os.Stderr, "sboot: an earlier attempt failed partway and may have been graded — %s\n",
 				gradeOnLabPage(course, stage))
 		}
-		// An answer this binary cannot read has no sentence of ours to explain it (an
-		// edge's HTML 413, a proxy's page, a 200 with no submission in it), so the
+		// An answer this binary cannot read may leave the learner with nothing to act on
+		// (an edge's own 413, a proxy's page, a 200 with no submission in it), so the
 		// learner is told where to send what they saw — last, after any recovery line
 		// (plan.md "A learner can reach us", sprint 1 item 8b; ledger G571).
 		if unreadable {
@@ -2293,93 +2528,80 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		// terminal, a no-op for every course whose tree is `os`.
 		fmt.Fprintln(vw, indent(retreeText(created.Detail, run, r.tree), "  "))
 	}
+	// The links again, where they may be why: the server can say only that a file is missing.
+	besideScore := func() {
+		if line := unsentWhy(r.treeName(), left); line != "" && deref(created.Score) < deref(created.MaxScore) {
+			fmt.Fprintln(vw, "     "+line)
+		}
+	}
 	switch created.Status {
 	case "passed":
-		// THE FLAGSHIP BRIDGE (docs/ai-features.md; ux-plan §6): when the
-		// platform created a review, the pass is *submitted for review* — the
-		// lab is finished by the Complete button ON that page, so this print
-		// must not claim completion and the CLI must not mark the stage
-		// verified (the server hasn't; the next online status read is truth).
-		// An older platform sends no review_url and the pre-review print below
-		// runs unchanged — the fallback the append-only rule requires.
-		if created.ReviewURL != "" {
-			fmt.Fprintf(vw, "\n  ✅ official grade: %d/%d — recorded\n", deref(created.Score), deref(created.MaxScore))
-			// Through the same submissionLink the fail path uses (R2R-7): with a
-			// ReviewURL present it IS the server's URL — one mechanism, both verdicts.
-			fmt.Fprintf(vw, "  Submitted → %s\n", submissionLink(created.ReviewURL, course, stage, created.ID))
-			// A LAB ALREADY COMPLETED has no Complete button on that page (QA DC1025-1,
-			// G1720): a resubmit of a Completed lab said "press Complete there — that's
-			// what finishes the lab" under a review page reading `[ lab complete ]`. The
-			// submission answer does not carry the stage's completed state, so the
-			// question goes to what this machine knows: the cached progress first, and
-			// when that does not say Completed, the completions answer bare `sboot`
-			// reads (courseProgress: one GET, 10 s, best-effort — on any failure the
-			// cache stands, and the cache not saying Completed means the Complete line,
-			// as before). The same tail `sboot test` gives a Completed lab (G1001).
-			done := st.isVerified(course, stage)
-			if !done {
-				courseProgress(st, course)
-				done = st.isVerified(course, stage)
+		// A PASS IS SUBMITTED, NOT COMPLETE (docs/ai-features.md; ux-plan §6): the lab is
+		// finished by the Complete button on the submission's page, so this print must not claim
+		// completion and the CLI must not mark the stage verified (the server hasn't; the next
+		// online status read is truth). One way for every pass (G6988): the answer carries no
+		// review_url when the review row could not be written or read, and Complete asks for a
+		// passing submission, not for a review.
+		fmt.Fprintf(vw, "\n  ✅ official grade: %d/%d — recorded\n", deref(created.Score), deref(created.MaxScore))
+		besideScore()
+		// Through the same submissionLink the fail path uses (R2R-7): with a
+		// ReviewURL present it IS the server's URL — one mechanism, both verdicts.
+		fmt.Fprintf(vw, "  Submitted → %s\n", submissionLink(created.ReviewURL, course, stage, created.ID))
+		// A LAB ALREADY COMPLETED has no Complete button on that page (QA DC1025-1,
+		// G1720): a resubmit of a Completed lab said "press Complete there — that's
+		// what finishes the lab" under a review page reading `[ lab complete ]`. The
+		// submission answer does not carry the stage's completed state, so the
+		// question goes to what this machine knows: the cached progress first, and
+		// when that does not say Completed, the completions answer bare `sboot`
+		// reads (courseProgress: one GET, 10 s, best-effort — on any failure the
+		// cache stands, and the cache not saying Completed means the Complete line,
+		// as before). The same tail `sboot test` gives a Completed lab (G1001).
+		// Asked before the run too, answered or not: once more, for 3 s at most. The
+		// platform has just answered with the grade, so an earlier silence is out of
+		// date, and "press Complete" on a Completed lab is wrong (G6982).
+		done := st.isVerified(course, stage)
+		if !done {
+			if completionsAsked[course] {
+				defer func(d time.Duration) { completionsTimeout = d }(completionsTimeout)
+				completionsTimeout = lockTimeout
 			}
-			if done {
-				fmt.Fprintf(vw, "  %s\n", completedLabHint)
-				// No submitted record: a Completed lab is past Complete (mergeSync's
-				// rule, which drops one for every verified stage). Tidiness — every
-				// reader checks isVerified first — but the cache stays truthful (G1720).
-				if err := st.save(); err != nil {
-					debugf("could not save state: %v", err)
-				}
-				return 0
-			}
-			// One line for every lab (#168, UX-KIR-7): "read your review, then press
-			// Complete there" was false on a lab with no code review (kernel-in-rust
-			// 00-welcome, whose page says "Lab 00 has no code review."), and the
-			// submission answer cannot tell the two apart — the server sends
-			// review_url for a pass with a review row AND for a stage that grades no
-			// learner code (submission-view.ts), the same field either way, and B3
-			// ruled a new /api/v1 field too large. So the line names no review: the
-			// "Submitted →" line above it is the link (G2690).
-			fmt.Fprintln(vw, "  "+submitCompleteLine)
-			// And bare `sboot` must say the same thing next, offline included: this
-			// stage is submitted, not verified (G972/G994). The next online answer
-			// that carries `passed_submissions` replaces the record.
-			score := ""
-			if deref(created.MaxScore) > 0 {
-				score = fmt.Sprintf("%d/%d", deref(created.Score), deref(created.MaxScore))
-			}
-			st.markSubmitted(course, stage, score, submissionLink(created.ReviewURL, course, stage, created.ID))
+			courseProgress(st, course)
+			done = st.isVerified(course, stage)
+		}
+		if done {
+			fmt.Fprintf(vw, "  %s\n", completedLabHint)
+			// No submitted record: a Completed lab is past Complete (mergeSync's
+			// rule, which drops one for every verified stage). Tidiness — every
+			// reader checks isVerified first — but the cache stays truthful (G1720).
 			if err := st.save(); err != nil {
 				debugf("could not save state: %v", err)
 			}
 			return 0
 		}
-		// Keep the offline orientation truthful without a round trip: this stage
-		// is now verified, and the next status screen should say so even on a
-		// plane.
-		st.markVerified(course, stage, fmt.Sprintf("%d/%d", deref(created.Score), deref(created.MaxScore)))
+		// One line for every lab (#168, UX-KIR-7): "read your review, then press
+		// Complete there" was false on a lab with no code review (kernel-in-rust
+		// 00-welcome, whose page says "Lab 00 has no code review."), and the
+		// submission answer cannot tell the two apart — the server sends
+		// review_url for a pass with a review row AND for a stage that grades no
+		// learner code (submission-view.ts), the same field either way, and B3
+		// ruled a new /api/v1 field too large. So the line names no review: the
+		// "Submitted →" line above it is the link (G2690).
+		fmt.Fprintln(vw, "  "+submitCompleteLine)
+		// And bare `sboot` must say the same thing next, offline included: this
+		// stage is submitted, not verified (G972/G994). The next online answer
+		// that carries `passed_submissions` replaces the record.
+		score := ""
+		if deref(created.MaxScore) > 0 {
+			score = fmt.Sprintf("%d/%d", deref(created.Score), deref(created.MaxScore))
+		}
+		st.markSubmitted(course, stage, score, submissionLink(created.ReviewURL, course, stage, created.ID))
 		if err := st.save(); err != nil {
 			debugf("could not save state: %v", err)
-		}
-		fmt.Fprintf(vw, "\n  ✅ official grade: %d/%d — stage complete!", deref(created.Score), deref(created.MaxScore))
-		if created.NextStage != nil {
-			// OPPORTUNISTIC PREFETCH. Completing this lab is the moment the next one
-			// becomes fetchable (sequential unlock just opened it), and it is also the
-			// moment the learner is most likely to close the laptop. Pull its tests now
-			// so a per-lab fetch never becomes the reason someone cannot start work on
-			// a train. Best-effort and silent: it is an optimisation, and failing it
-			// costs one download later.
-			if created.NextStage.Live {
-				prefetchLab(course, created.NextStage.ID)
-				fmt.Fprintf(vw, " Next up: %s\n", created.NextStage.ID)
-			} else {
-				fmt.Fprintf(vw, " Next up: %s (coming soon)\n", created.NextStage.Title)
-			}
-		} else {
-			fmt.Fprintln(vw, " Course complete!")
 		}
 		return 0
 	case "failed":
 		fmt.Fprintf(vw, "\n  ❌ official grade: %d/%d\n", deref(created.Score), deref(created.MaxScore))
+		besideScore()
 		// F06-2 (rust-for-beginners dogfood 2026-08-24): the failing verdict gets the
 		// same pointer a passing one gets. The learner who just recorded a
 		// failure on purpose — possibly because they suspect the grader — is the
@@ -2392,16 +2614,21 @@ func submit(r repo, stage string, ga gradedArgs) int {
 		// local dev's failure at a production page that could not exist).
 		if link := submissionLink(created.ReviewURL, course, stage, created.ID); link != "" {
 			fmt.Fprintf(vw, "  Recorded → %s\n", link)
-			fmt.Fprintln(vw, "  this run and its evidence are on that page — its Stuck? panel picks up from here")
+			// The page holds the score and which checks failed; why they failed is only
+			// in the detail printed above (G7249).
+			fmt.Fprintln(vw, "  the lab page marks the checks that failed, under Grading")
 		}
-		// This line used to read "the server rubric includes hidden checks; make it
-		// work, not just print". D1 removed the hidden checks, so blaming a stricter
-		// rubric would now be false — and D3 makes the honest reading exact. If the
-		// local gate went green and the server did not, the two runs graded the SAME
-		// checks, so what differs is the two machines.
+		// Both runs graded the same checks (D1, D3). What can differ is the upload: it is
+		// packed after the run, so a file saved in between is sent as saved (G7249). The
+		// words are true of every cause, because this binary must not choose by the
+		// server's sentence: it would then match that wording for ever.
 		if res.exitCode == 0 && !res.launchFailed {
-			fmt.Fprintln(vw, "     Your local run passed, so the difference is between your machine and")
-			fmt.Fprintln(vw, "     ours, not between two sets of checks. Please report it.")
+			fmt.Fprintln(vw, "     Your run passed here and failed on the server. A file in your project may")
+			fmt.Fprintln(vw, "     have changed while `sboot submit` ran. Follow any step the lines above")
+			fmt.Fprintln(vw, "     give, then submit again and save nothing until it finishes:")
+			fmt.Fprintf(vw, "       sboot submit %s\n", stage)
+			fmt.Fprintf(vw, "     If the server fails it again, please email %s with\n", contactEmail)
+			fmt.Fprintln(vw, "     what both runs printed.")
 		}
 		return 1
 	case "error":
@@ -2448,7 +2675,36 @@ func scoreText(res graderRun) string {
 // that shape the failing checks are the starter stubs, "fix these first" is
 // wrong, and a `--force` suggestion would invite recording a forced 0/N on an
 // unstarted lab — so the copy names both interpretations, explicitly, instead.
-func reportGateFailure(stage, freshDefault string, res graderRun) {
+//
+// force: she asked with --force. That changes the answer to a failed build alone; a run
+// whose checks failed does not come here with it.
+func reportGateFailure(stage, freshDefault string, res graderRun, force bool) {
+	// A build that stopped at a failed download (sprint 23 #348) did not fail a check:
+	// nothing to fix, no capture to force, and one command to type. Before the fresh
+	// default below, which says "This graded": the next run, with the file, says it.
+	if res.downloadFailed {
+		fmt.Fprintln(os.Stderr, "\n── not submitted: the local check could not finish without that download")
+		fmt.Fprintln(os.Stderr, "   No submission was created and nothing was sent.")
+		fmt.Fprintf(os.Stderr, "   Check your connection, then run: sboot submit %s\n", stage)
+		return
+	}
+	// Any other failed build: no check ran and there is nothing to force (G6980; the
+	// product manager's words). The answers below that also fit one come first: a next lab nobody
+	// touched, a clang that failed its try, a C tool or a linker that is not here.
+	noLinker := res.buildFailed && missingLinker(hostOS, res.buildOut)
+	if res.buildFailed && freshDefault == "" && !noLinker && !res.clangFailed && len(res.missingTools) == 0 {
+		why := "so no check ran"
+		if force {
+			why = "so there is no run for --force to send"
+		}
+		fmt.Fprintf(os.Stderr, "\n── not submitted: the build failed, %s\n", why)
+		fmt.Fprintln(os.Stderr, "   No submission was created and nothing was sent.")
+		fmt.Fprintf(os.Stderr, "   When it builds, run: sboot submit %s\n", stage)
+		if !force { // a --force run is not recorded: the hint would answer for an older one
+			fmt.Fprintf(os.Stderr, "   Stuck on an error? sboot hint %s\n", stage)
+		}
+		return
+	}
 	fmt.Fprintf(os.Stderr, "\n── not submitted: the local check did not pass (%s)\n", scoreText(res))
 	if freshDefault != "" {
 		fmt.Fprintf(os.Stderr, "   This graded %s — your current lab, which has no work on this machine\n", stage)
@@ -2458,10 +2714,20 @@ func reportGateFailure(stage, freshDefault string, res graderRun) {
 		fmt.Fprintf(os.Stderr, "     start lab %s:     work through its brief, then sboot test %s\n", labNumber(stage), stage)
 		return
 	}
+	if res.clangFailed {
+		fmt.Fprintln(os.Stderr, clangFailedGate)
+		fmt.Fprintf(os.Stderr, "   no submission was created and nothing was sent. Once that is fixed: sboot test %s, then submit.\n", stage)
+		return
+	}
+	if len(res.missingTools) > 0 {
+		fmt.Fprintln(os.Stderr, "   The build did not find "+strings.Join(res.missingTools, " or ")+" on this machine (what to install is above);")
+		fmt.Fprintf(os.Stderr, "   no submission was created and nothing was sent. Once that is installed: sboot test %s, then submit.\n", stage)
+		return
+	}
 	// A build that died on a MISSING LINKER is not "these" to fix, and there is
 	// no capture to force (skeptic, 2026-09-23): the rung above already named
 	// the install, so say only that the gate waits for it.
-	if res.buildFailed && missingLinker(hostOS, res.buildOut) {
+	if noLinker {
 		fmt.Fprintln(os.Stderr, "   The build never got past your machine's missing linker (the install line is above);")
 		fmt.Fprintf(os.Stderr, "   no submission was created and nothing was sent. Once it is installed: sboot test %s, then submit.\n", stage)
 		return
@@ -2490,7 +2756,7 @@ func reportGateFailure(stage, freshDefault string, res graderRun) {
 // itself, which the platform refuses by name for a rubric that needs one. Only a
 // 200 is read for it: a refusal carries no nonce.
 func submitPreflightNonce(course, stage string) (string, *apiError) {
-	// SBOOT_OFFLINE promises "skip every network call", and this call is the
+	// SBOOT_OFFLINE promises "no network call of its own", and this call is the
 	// easiest one to honor it with: it is an optimisation, and skipping it just
 	// means the POST decides. (Unreachable since 2026-10-04: submit refuses under
 	// SBOOT_OFFLINE before it gets here, G506. Until then this said the POST would
@@ -2514,6 +2780,7 @@ func submitPreflightNonce(course, stage string) (string, *apiError) {
 		Err       string `json:"error"`
 		RenamedTo string `json:"renamed_to"`
 		Nonce     string `json:"nonce"`
+		Lock      string `json:"lock"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&r)
 	switch resp.StatusCode {
@@ -2521,7 +2788,7 @@ func submitPreflightNonce(course, stage string) (string, *apiError) {
 		if r.Err == "" {
 			r.Err = "refused"
 		}
-		return "", &apiError{status: resp.StatusCode, msg: r.Err}
+		return "", &apiError{status: resp.StatusCode, msg: r.Err, lock: r.Lock}
 	case http.StatusGone:
 		// A RENAMED COURSE (410 Gone, lib/api-gate.ts renamedResponse). On this route
 		// it can mean nothing else: the workspace's `course = "…"` names an id that
@@ -2566,6 +2833,7 @@ func submitPreflightNonce(course, stage string) (string, *apiError) {
 			return "", &apiError{status: resp.StatusCode, msg: r.Err}
 		}
 	case http.StatusOK:
+		labOpen[course+"/"+stage] = true
 		if validNonce(r.Nonce) {
 			return r.Nonce, nil
 		}
@@ -2595,8 +2863,8 @@ func validNonce(s string) bool {
 // this CLI has always uploaded — it is now a named part next to the capture, because
 // the server judges the capture and reads the source, and one request that either
 // wholly succeeds or wholly fails leaves no half-submitted state to reason about.
-// With no capture (nothing but `--force` past a failed local run can produce that,
-// and the platform refuses it) the body is the raw tarball, exactly as before.
+// With no capture the body would be the raw tarball, as before D8, and the platform refuses that:
+// submit stops before it gets here (noRecordOfTheRun).
 func submitBody(archive, capture []byte) (body []byte, contentType string, err error) {
 	if capture == nil {
 		return archive, "application/gzip", nil
@@ -2624,13 +2892,49 @@ func submitBody(archive, capture []byte) (body []byte, contentType string, err e
 	return buf.Bytes(), w.FormDataContentType(), nil
 }
 
-// readCapture returns the gate's capture, or nil if there isn't a usable one.
+// recordPath is where the engine writes a submitted run's record (its capture): sboot's own folder, beside
+// verdict.lbx. Not the folder for temporary files: a run can pass without that one (G7187).
+func recordPath(run string) string { return filepath.Join(run, "build", "submit-record.json") }
+
+// freshRecord is recordPath with no earlier run's record there. "" when one could not be removed: the
+// engine is then asked for none, and submit stops, for an old record must never go up as this run's.
+func freshRecord(run string) string {
+	p := recordPath(run)
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	return p
+}
+
+// noRecordOfTheRun is what `sboot submit` prints when the engine graded the run and left no record of it,
+// or none that can be read. Permanent with sboot-v0.25.0, word for word (the CLI release policy); the PM's words.
+const noRecordOfTheRun = "sboot: Nothing was submitted: sboot could not keep its record of the run above, which it sends with your code. " +
+	"This is not about your code, and the result of the local check above still stands. " +
+	"The record goes in the folder `%s`. Its disk may be full, or you may not have permission to write there. " +
+	"Free some space, or make that folder writable. Then run the same `sboot submit` command again.\n"
+
+// nearestFolder is dir, or the first folder above it that is there: one she can find.
+func nearestFolder(dir string) string {
+	for {
+		up := filepath.Dir(dir)
+		if st, err := os.Stat(dir); (err == nil && st.IsDir()) || up == dir {
+			return dir
+		}
+		dir = up
+	}
+}
+
+// readRecord is readCapture; a test makes one during which another run takes the project.
+var readRecord = readCapture
+
+// readCapture returns the gate's capture, or nil if there isn't a whole one. The engine writes it in place,
+// so a disk that fills leaves its first part, which the server's judge cannot read (G7187).
 func readCapture(path string) []byte {
 	if path == "" {
 		return nil
 	}
 	b, err := os.ReadFile(path)
-	if err != nil || len(b) == 0 {
+	if err != nil || !json.Valid(b) {
 		return nil
 	}
 	return b
@@ -2664,7 +2968,7 @@ func readCapture(path string) []byte {
 // nobody should have to type over their own work. A non-empty directory with NO
 // sboot.toml is still refused: it is not ours, and we do not know what is in it.
 func runStart(course, dirFlag string, yes bool) {
-	// SBOOT_OFFLINE promises "skip every network call", and a start is a download
+	// SBOOT_OFFLINE promises "no network call of its own", and a start is a download
 	// (QA WK1-C-2, G916): the manifest call below already respected the switch and
 	// fell through, the workspace download did not. Refused at once, before a
 	// folder is made, the way G506 refuses a submit and auth.go a login.
@@ -2675,8 +2979,7 @@ func runStart(course, dirFlag string, yes bool) {
 	// Ask the platform before anything lands on disk: a signed-out learner is
 	// answered here, and the title and first lab come from the manifest. The
 	// folder's name does not depend on it (`sourceboot-<course>`, workspaceName).
-	title, firstStage, firstTitle := course, "", ""
-	specTree := ""
+	title, firstStage, firstTitle, specTree := courseShape(course, nil)
 	m, err := fetchManifest(course)
 	// A course that runs inside WSL2 stops a native Windows start HERE — after the
 	// one request that asks, before a folder, a download or a toolchain line
@@ -2703,16 +3006,7 @@ func runStart(course, dirFlag string, yes bool) {
 		}
 	}
 	if err == nil {
-		if m.Title != "" {
-			title = m.Title
-		}
-		specTree = m.Tree
-		for _, l := range m.Labs {
-			if l.Live {
-				firstStage, firstTitle = l.Stage, l.Title
-				break
-			}
-		}
+		title, firstStage, firstTitle, specTree = courseShape(course, m)
 	} else if e, ok := err.(*apiError); ok && e.status == http.StatusUnauthorized {
 		// `sboot start` is the FIRST command anyone runs, so this is the expected
 		// first failure rather than an edge case, and it is answered here — before a
@@ -2741,7 +3035,7 @@ func runStart(course, dirFlag string, yes bool) {
 			fmt.Fprintf(os.Stderr, "sboot: pick another folder: sboot start %s --dir <name>\n", course)
 			exitWith(2)
 		}
-		repairStart(course, dest, title, firstStage, firstTitle, specTree, yes)
+		repairStart(course, dest, firstStage, yes, err)
 		return
 	case dirNonEmpty(dest):
 		fmt.Fprintf(os.Stderr, "sboot: ./%s already exists and is not empty — and it is not a %s workspace.\n", dest, brandName)
@@ -2761,6 +3055,29 @@ func runStart(course, dirFlag string, yes bool) {
 	// refused as "not empty" — ledger C5, i.e. one flaky connection between a
 	// learner and an unrecoverable first five minutes. Staging makes the failure
 	// leave nothing at all behind, which is a better answer than any message.
+	//
+	// NOTHING IS WRITTEN ON A GUESS (G6660, G6661). With no manifest yet, one answer was lost.
+	// The folder's name and what the README may claim are the manifest's to say, so it is asked
+	// for once more, and without it nothing stays on disk. Asked BEFORE the staging folder is
+	// made: a Ctrl-C in this wait then has nothing to leave behind (G6664). Without it the starter is
+	// not asked for: the platform counts that download as a course started (G6889). Both routes have
+	// one gate, so a refusal says here what it would say there.
+	if m == nil {
+		if m, err = fetchManifest(course); err != nil {
+			if e, answered := err.(*apiError); !answered {
+				err = fmt.Errorf("could not reach the platform (%w)", err)
+			} else if e.noSentence {
+				e.msg = fmt.Sprintf("HTTP %d", e.status)
+			}
+			reportWorkspaceFailure(course, err)
+			exitWith(2)
+		}
+		if wsl2Stops(m.Windows) { // the check above had only the catalog to go by (G6663)
+			reportWSL2(os.Stderr, course, "nothing was fetched or created")
+			exitWith(2)
+		}
+		title, firstStage, firstTitle, specTree = courseShape(course, m)
+	}
 	stagedDir, err := os.MkdirTemp(filepath.Dir(absOr(dest)), ".sboot-start-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sboot: could not create a working directory next to ./%s (%v)\n", dest, err)
@@ -2782,7 +3099,7 @@ func runStart(course, dirFlag string, yes bool) {
 	// keyed on it. The spec download below is the one network wait left in this
 	// command, so a Ctrl-C there used to leave a full tree with no manifest —
 	// exactly the "not one of ours, refusing" shape P-16 exists to end.
-	if err := writeRepoFiles(dest, course, title, firstStage, specTree); err != nil {
+	if err := writeRepoFiles(dest, course, title, firstStage, specTree, true); err != nil {
 		fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
 		exitWith(2)
 	}
@@ -2790,7 +3107,7 @@ func runStart(course, dirFlag string, yes bool) {
 	// The tests + grader, into the cache. Deliberately AFTER the scaffold: if this
 	// half fails (offline mid-setup) the learner still has their repo and a later
 	// `sboot test` will finish the job, rather than being left with nothing.
-	fetchTests(course, firstStage)
+	fetchTests(course, firstStage, false)
 
 	abs, _ := filepath.Abs(dest)
 	printWorkspaceReady(abs, course, specTree)
@@ -2815,6 +3132,25 @@ func runStart(course, dirFlag string, yes bool) {
 	printFirstLabIn(course, dest, firstStage, firstTitle, true)
 }
 
+// courseShape is what the files `start` writes and its last lines take from the course's
+// manifest; with none, the course's id and nothing else.
+func courseShape(course string, m *specManifest) (title, firstStage, firstTitle, tree string) {
+	title = course
+	if m == nil {
+		return title, "", "", ""
+	}
+	if m.Title != "" {
+		title = m.Title
+	}
+	for _, l := range m.Labs {
+		if l.Live {
+			firstStage, firstTitle = l.Stage, l.Title
+			break
+		}
+	}
+	return title, firstStage, firstTitle, m.Tree
+}
+
 // repairStart is `sboot start` run against a workspace that already exists: put
 // back what is missing, touch nothing that is there, and say which it was.
 //
@@ -2823,57 +3159,112 @@ func runStart(course, dirFlag string, yes bool) {
 // paths ABSENT from the workspace are copied across, so a file the learner has
 // edited is not compared, not backed up, and not read. writeRepoFiles has the same
 // rule for the four files it generates.
-func repairStart(course, dest, title, firstStage, firstTitle, specTree string, yes bool) {
+//
+// `specErr` is what the request for the course's manifest failed with, if it did.
+func repairStart(course, dest, firstStage string, yes bool, specErr error) {
 	fmt.Printf("── %s is already here — checking what is missing\n", dest)
 	var repaired []string
+	checked := false                 // the starter was fetched and compared (G6666): only then can it say "nothing was missing"
+	final := refusedForGood(specErr) // then the same command later gets the same answer, and is not told as a way out (G6887)
 
 	stagedDir, err := os.MkdirTemp(filepath.Dir(absOr(dest)), ".sboot-start-")
-	if err == nil {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sboot: could not create a working directory next to %s (%v)\n", absOr(dest), err)
+	} else {
 		defer os.RemoveAll(stagedDir)
 		if err := fetchWorkspace(course, stagedDir); err != nil {
 			// A repair that cannot reach the platform still repairs the cache half
 			// below; say so once and carry on.
 			fmt.Fprintf(os.Stderr, "sboot: could not re-fetch the starter tree (%v)\n", err)
+			final = final || refusedForGood(err)
 		} else {
 			restored, err := copyMissing(stagedDir, dest)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "sboot: could not restore missing files (%v)\n", err)
 			}
+			checked = err == nil
 			repaired = append(repaired, restored...)
 		}
 	}
 
 	before, _ := cachedSpec(course)
-	fetchTests(course, firstStage)
+	fetchTests(course, firstStage, final)
 	if after, ok := cachedSpec(course); ok && after.dir != before.dir {
 		repaired = append(repaired, "the course's tests + grading engine")
 	}
+
+	// What the course is (G6662): the platform's answer in this run, to fetchTests if not
+	// before, else the course as this machine last had it. With neither, no README is written
+	// and no lab is named: both would be a guess.
+	m, known := fetchedManifest[course]
+	if !known {
+		m, known = cachedManifest(course)
+	}
+	title, firstStage, firstTitle, specTree := courseShape(course, &m)
+	noReadme := false
 
 	// The four generated files, restored one by one — writeRepoFiles skips what
 	// exists, so this only has to notice what did not.
 	for _, f := range []string{manifestName, "LICENSE", ".gitignore", "README.md"} {
 		if _, err := os.Stat(filepath.Join(dest, f)); err != nil {
+			if f == "README.md" && !known {
+				noReadme = true
+				continue
+			}
 			repaired = append(repaired, f)
 		}
 	}
-	if err := writeRepoFiles(dest, course, title, firstStage, specTree); err != nil {
+	if err := writeRepoFiles(dest, course, title, firstStage, specTree, known); err != nil {
 		fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
 		exitWith(2)
 	}
 
+	// Can `sboot test` find her code (G6665)? 0.24.0 and older could leave a sboot.toml with no
+	// `tree` line for a course whose folder is not os/: she is told the line, and no file of hers
+	// is edited. An older workspace that does use os/ has that folder, and is not told.
 	abs, _ := filepath.Abs(dest)
-	if len(repaired) == 0 {
+	named := treeFromManifest(dest)
+	codeDir := filepath.Join(abs, treeOr(named))
+	found := isDir(codeDir)
+	tellTree := !found && named == "" && specTree != "" && isDir(filepath.Join(abs, specTree))
+	switch {
+	case len(repaired) == 0 && (noReadme || !found): // said below
+	case len(repaired) == 0 && !checked:
+		fmt.Printf("\n── could not check %s for missing files (the reason is above).\n", abs)
+	case len(repaired) == 0:
 		fmt.Printf("\n── nothing was missing: %s is complete.\n", abs)
-	} else {
+	default:
 		fmt.Printf("\n── repaired %s:\n", abs)
 		for _, r := range repaired {
 			fmt.Printf("   + %s\n", r)
 		}
 		fmt.Println("   your own files were not touched — only what was absent came back.")
 	}
+	if noReadme {
+		fmt.Fprintln(os.Stderr, "sboot: README.md is missing, and was not written: sboot could not get this course's details from the platform.")
+		if !final {
+			fmt.Fprintln(os.Stderr, "sboot: run the same command again later to get the README back.")
+		}
+	}
+	if tellTree {
+		fmt.Fprintf(os.Stderr, "sboot: sboot.toml does not say which folder your code is in, so `sboot test` cannot find it.\n"+
+			"sboot: add this line at the end of sboot.toml:\n"+
+			"         tree = %q\n"+
+			"sboot: if README.md says your work is in `os/`, delete README.md too, then run the same command again.\n", specTree)
+	} else if !found { // the first line is the one `sboot submit` stops with
+		fmt.Fprintf(os.Stderr, "sboot: no %s/ tree at %s\n", treeOr(named), codeDir)
+		later := " If not, run the same command again later."
+		if final {
+			later = ""
+		}
+		fmt.Fprintln(os.Stderr, "sboot: if you renamed or moved that folder, or edited sboot.toml, change it back."+later)
+	}
 	origin, _ := existingRemote(abs)
 	rememberWorkspace(course, abs, origin)
 	localRepoStep(os.Stderr, abs, course, yes)
+	if !known || !found { // no lab to name, or a `sboot test` that would stop
+		return
+	}
 	// A repair can be over a starter nobody has touched yet (the first `start`, run
 	// again): that tree is as bare as a fresh one, and gets the same block.
 	printFirstLabIn(course, dest, firstStage, firstTitle, looksFresh(dest, course))
@@ -3027,9 +3418,9 @@ func labSpan(labs []labInfo) string {
 	return "labs " + first + "–" + last
 }
 
-// freshStarterLines are the three lines a bare starter gets under an account with
+// freshStarterLines are the lines a bare starter gets under an account with
 // verified code labs (G2610): what is missing, and the way back to the learner's
-// own code as one command that works from where it is printed (ownCodeLine) —
+// own code as commands that work from where they are printed (ownCodeLines) —
 // the remote this machine recorded, else the placeholder resume.go's notes use.
 func freshStarterLines(p func(string, string) string, st *guidanceState, course, dest string, missing []labInfo) {
 	fmt.Printf("  this folder is a fresh starter, without %s's code (verified on your account).\n", labSpan(missing))
@@ -3038,7 +3429,19 @@ func freshStarterLines(p func(string, string) string, st *guidanceState, course,
 		url, why = rec.Remote, "  your own code instead:"
 	}
 	fmt.Println(p(ansiDim, why))
-	fmt.Printf("    %s\n", p(ansiGreen, ownCodeLine(url, course, besideStarter(dest))))
+	if url == repoURLPlaceholder {
+		fmt.Println(p(ansiDim, "  "+repoURLNote))
+	}
+	for _, c := range ownCodeLines(url, course, besideStarter(dest)) {
+		printCommands(os.Stdout, "    ", p(ansiGreen, c))
+	}
+}
+
+// refusedForGood: the platform answered, and its answer to the same request later is the same: a 4xx, but not
+// a 429. No answer, and a 5xx, are not.
+func refusedForGood(err error) bool {
+	var e *apiError
+	return errors.As(err, &e) && platformAnswerCode(e.status) != exitPlatform
 }
 
 // fetchWorkspace downloads the course's starter tree into `dest`.
@@ -3066,8 +3469,13 @@ func fetchWorkspace(course, dest string) error {
 }
 
 func reportWorkspaceFailure(course string, err error) {
-	fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
-	if e, ok := err.(*apiError); ok {
+	e, ok := err.(*apiError)
+	lead := ""
+	if ok && e.status >= 500 {
+		lead = "the platform had a problem on its side: "
+	}
+	fmt.Fprintf(os.Stderr, "sboot: %s%v\n", lead, err)
+	if ok {
 		if e.status == http.StatusUnauthorized {
 			reportSignedOut("sboot start " + course)
 			return
@@ -3080,7 +3488,7 @@ func reportWorkspaceFailure(course string, err error) {
 			return
 		}
 	}
-	fmt.Fprintln(os.Stderr, "sboot: nothing was left on disk — re-run `sboot start` when it is back.")
+	fmt.Fprintln(os.Stderr, "sboot: nothing was left on disk. Run the same command again; if it still fails, wait a few minutes.")
 }
 
 // reportSignedOut answers a 401 on the first command anyone runs.
@@ -3095,7 +3503,13 @@ func reportWorkspaceFailure(course string, err error) {
 // `retry` is the command the reader was running, printed verbatim as the second
 // step — `sboot start <course>` or `sboot resume <what they typed>` — because the
 // point of naming it is that they can paste it.
+//
+// With SBOOT_TOKEN set the 401 is about that token, and `sboot login` would pair nothing (G6993).
 func reportSignedOut(retry string) {
+	if refusedVariable() {
+		fmt.Fprintf(os.Stderr, "\n  P%s\n  Then run this again:\n    %s\n", freshTokenWay()[1:], retry)
+		return
+	}
 	p := painter(os.Stderr)
 	fmt.Fprintf(os.Stderr, "\n  This machine is not connected to your account yet:\n")
 	fmt.Fprintf(os.Stderr, "    %s\n", p(ansiGreen, "sboot login"))
@@ -3106,22 +3520,29 @@ func reportSignedOut(retry string) {
 
 // fetchTests puts the course's tests and grading engine in the cache, and the
 // first live lab's checks beside them. Never fatal: the workspace is on disk and
-// the next `sboot test` finishes the job.
-func fetchTests(course, firstStage string) {
+// the next `sboot test` finishes the job. Unless the platform has `refused` this course: then the
+// next one is refused too, and the reason is all there is to say (G6887). The caller knows that;
+// ensureSpec's error is plain text and does not. It reports whether the course's tests can be used here.
+func fetchTests(course, firstStage string, refused bool) bool {
 	s, err := ensureSpec(course, "")
 	if err != nil {
+		if refused {
+			fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
+			return false
+		}
 		fmt.Fprintf(os.Stderr, "sboot: note — the tests are not cached yet (%v)\n", err)
-		fmt.Fprintln(os.Stderr, "sboot: run `sboot fetch` when you're back online.")
-		return
+		fmt.Fprintln(os.Stderr, "sboot: once that is solved, `sboot test` downloads them.")
+		return false
 	}
 	// Only the FIRST lab's tests. Per-lab download is the point: tests for labs
 	// this learner has not reached never touch their disk
 	// (the workspace-split design "Per-lab test download, not per-course").
 	if firstStage != "" {
-		if err := fetchLab(course, firstStage, s.dir); err != nil {
+		if err := fetchLab(s, firstStage); err != nil {
 			debugf("first lab not fetched at start: %v", err)
 		}
 	}
+	return true
 }
 
 // ── the small filesystem half of start ──────────────────────────────────────────
@@ -3210,6 +3631,309 @@ func copyMissing(src, dst string) ([]string, error) {
 	return written, err
 }
 
+// reportTooLarge explains an HTTP 413 (G5587): the platform's sentence when it sent
+// one, ours when the body is anything else (the host's edge refuses a large body
+// before our route runs, with a page of its own, which is never printed), then the
+// sizes, the largest files that were packed, and what to do. The limit is the
+// platform's to know: no number of it is in this binary, which cannot be recalled.
+func reportTooLarge(r repo, stage, platformSays string, packed, capture int) {
+	mb := func(n int64) string {
+		if n < 1e5 {
+			return "under 0.1 MB"
+		}
+		return fmt.Sprintf("%.1f MB", float64(n)/1e6)
+	}
+	tree := r.treeName()
+	if said := serverMessage(platformSays); said != "" {
+		fmt.Fprintf(os.Stderr, "sboot: submission rejected: %s (HTTP 413)\n", said)
+	} else {
+		fmt.Fprintln(os.Stderr, "sboot: this submission is too large for the platform to accept, so it was not graded (HTTP 413).")
+	}
+	fmt.Fprintf(os.Stderr, "sboot: %s/ is %s once packed for upload; the record of your run, which holds what it printed, is %s.\n", tree, mb(int64(packed)), mb(int64(capture)))
+
+	type file struct {
+		name string
+		size int64
+	}
+	var files []file
+	root := treeRoot(r.osDir())
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil // it packed a moment ago; a name lost here costs a hint
+		}
+		if d.IsDir() && p != root && neverPacked(d.Name()) {
+			return filepath.SkipDir
+		}
+		if info, err := d.Info(); err == nil && d.Type().IsRegular() {
+			rel, _ := filepath.Rel(root, p)
+			files = append(files, file{tree + "/" + filepath.ToSlash(rel), info.Size()})
+		}
+		return nil
+	})
+	slices.SortFunc(files, func(a, b file) int { return cmp.Compare(b.size, a.size) })
+	fmt.Fprintf(os.Stderr, "sboot: the largest files in %s/, before packing:\n", tree)
+	for _, f := range files[:min(3, len(files))] {
+		fmt.Fprintf(os.Stderr, "         %s  (%s)\n", serverMessage(f.name), mb(f.size))
+	}
+	fmt.Fprintf(os.Stderr, "sboot: move what your code does not need out of %s/, then run `sboot submit %s` again.\n", tree, stage)
+	fmt.Fprintln(os.Stderr, "sboot: if it is the record of your run that is big, make your code print less, then submit again.")
+}
+
+// isSource: a file the build reads as her code, by its name. Not Cargo.lock, which cargo writes, nor
+// ._main.rs, which macOS keeps beside main.rs on a disk that is not its own.
+func isSource(name string) bool {
+	if strings.HasPrefix(name, "._") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".c", ".h", ".s", ".rs", ".toml", ".ld", ".asm", ".mk":
+		return true
+	}
+	return name == "Makefile" || name == "rust-toolchain"
+}
+
+// isBuildOutput is a folder where no source of hers is looked for: what is never packed, and the
+// C courses' and an older course's output.
+func isBuildOutput(dir string) bool { return neverPacked(dir) || dir == "out" || dir == "build" }
+
+// sourceSums is every source file of hers now, by its name in the archive. One that cannot be read
+// is left out; the packing stops at it.
+func sourceSums(dir string) map[string][sha256.Size]byte {
+	root, sums := treeRoot(dir), map[string][sha256.Size]byte{}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		switch {
+		case err != nil || p == root:
+		case d.IsDir() && isBuildOutput(d.Name()):
+			return filepath.SkipDir
+		case d.Type().IsRegular() && isSource(d.Name()):
+			if data, err := os.ReadFile(p); err == nil {
+				rel, _ := filepath.Rel(root, p)
+				sums[filepath.ToSlash(rel)] = sha256.Sum256(data)
+			}
+		}
+		return nil
+	})
+	return sums
+}
+
+// changedSince is the first source file, by name, whose packed bytes are not the ones it had
+// before, or that is gone. Known: an edit made and undone while sboot runs, a new file, and a
+// file with no source file's name (data that the code includes) are not seen.
+func changedSince(before, packed map[string][sha256.Size]byte) string {
+	for _, name := range slices.Sorted(maps.Keys(before)) {
+		if now, there := packed[name]; !there || now != before[name] {
+			return name
+		}
+	}
+	return ""
+}
+
+// unsent is a thing below her source folder that the packing leaves out, because it is no plain file.
+type unsent struct {
+	name   string // from her source folder, with "/"
+	link   bool
+	folder bool // it leads to a folder
+	dead   bool // it leads nowhere she can reach, so what it stood for is not known
+}
+
+// mayHang: a pipe or socket with a source file's name, outside build output. A build that takes *.c
+// opens a pipe and waits for a writer. Nothing unsent stops a submit (B310, B314): sboot cannot tell
+// what the build reads from what it does not, and says so instead.
+func (u unsent) mayHang() bool {
+	return !u.link && !u.folder && isSource(path.Base(u.name)) && !slices.ContainsFunc(strings.Split(u.name, "/"), isBuildOutput)
+}
+
+// notPlain is everything in her source that is unsent, but for an editor's lock: Emacs keeps a link
+// to nothing, .#noalloc.c, beside a file with unsaved changes.
+func notPlain(dir string) (left []unsent) {
+	root := treeRoot(dir)
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || p == root {
+			return nil // what cannot be read stops the packing, which says so
+		}
+		if d.IsDir() {
+			if neverPacked(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type().IsRegular() || neverPacked(d.Name()) || strings.HasPrefix(d.Name(), ".#") {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		_, notALink := os.Readlink(p)
+		at, err := os.Stat(p)
+		left = append(left, unsent{name: filepath.ToSlash(rel), link: notALink == nil, folder: err == nil && at.IsDir(), dead: err != nil})
+		return nil
+	})
+	return left
+}
+
+// byKind is the links with a source file's name, those to a folder, the other links, and the rest.
+func byKind(left []unsent) (source, folders, links, rest []unsent) {
+	for _, u := range left {
+		switch {
+		case u.folder:
+			folders = append(folders, u)
+		case !u.link:
+			rest = append(rest, u)
+		case isSource(path.Base(u.name)):
+			source = append(source, u)
+		default:
+			links = append(links, u)
+		}
+	}
+	return source, folders, links, rest
+}
+
+// unsentShown is how many names one list holds; the others are counted.
+const unsentShown = 3
+
+// unsentNames is "metal/a.c, metal/b.c and metal/c.c", or "…, metal/c.c and 2 more". Never where a
+// link leads: that may be private.
+func unsentNames(tree string, us []unsent) string {
+	var names []string
+	for _, u := range us[:min(len(us), unsentShown)] {
+		names = append(names, tree+"/"+serverMessage(u.name))
+	}
+	if more := len(us) - len(names); more > 0 {
+		names = append(names, fmt.Sprintf("%d more", more))
+	}
+	if last := len(names) - 1; last > 0 {
+		return strings.Join(names[:last], ", ") + " and " + names[last]
+	}
+	return names[0]
+}
+
+// unsentNotes is what she is told before anything is sent: a line for the links that are likely her
+// code, one for all other links, one for what is no link.
+func unsentNotes(tree string, left []unsent) (lines []string) {
+	source, folders, links, rest := byKind(left)
+	switch len(source) {
+	case 0:
+	case 1:
+		lines = append(lines, unsentNames(tree, source)+" is a link, so it is not sent: sboot sends files, never links. If your code uses it, replace the link with the file itself and submit again.")
+	default:
+		lines = append(lines, unsentNames(tree, source)+" are links, so they are not sent: sboot sends files, never links. If your code uses one, replace that link with the file itself and submit again.")
+	}
+	var also []string
+	list := func(us []unsent, one, many string) {
+		switch len(us) {
+		case 0:
+		case 1:
+			also = append(also, fmt.Sprintf("1 %s (%s)", one, unsentNames(tree, us)))
+		default:
+			also = append(also, fmt.Sprintf("%d %s (%s)", len(us), many, unsentNames(tree, us)))
+		}
+	}
+	list(folders, "link to a folder", "links to folders")
+	if len(source)+len(folders) > 0 {
+		list(links, "other link", "other links")
+	} else {
+		list(links, "link", "links")
+	}
+	if len(also) > 0 {
+		uses, link := "one", "that link"
+		if len(folders)+len(links) == 1 {
+			uses, link = "it", "the link"
+		}
+		itself := "file or folder"
+		switch {
+		case len(links) == 0:
+			itself = "folder"
+		case len(folders) == 0 && !slices.ContainsFunc(links, func(u unsent) bool { return u.dead }):
+			itself = "file"
+		}
+		lines = append(lines, "not sent: "+strings.Join(also, " and ")+". That is fine unless your code uses "+uses+"; if it does, replace "+link+" with the "+itself+" itself.")
+	}
+	switch len(rest) {
+	case 0:
+	case 1:
+		lines = append(lines, unsentNames(tree, rest)+" is not a plain file, so it is not sent.")
+	default:
+		lines = append(lines, unsentNames(tree, rest)+" are not plain files, so they are not sent.")
+	}
+	return lines
+}
+
+// unsentWhy is the line beside an official score below full marks, "" when no link was left out.
+func unsentWhy(tree string, left []unsent) string {
+	source, folders, links, _ := byKind(left)
+	switch all := slices.Concat(source, folders, links); len(all) {
+	case 0:
+		return ""
+	case 1:
+		return unsentNames(tree, all) + " is a link and was not sent; that may be why the score is not full."
+	default:
+		return unsentNames(tree, all) + " are links and were not sent; that may be why the score is not full."
+	}
+}
+
+// leftOutNote is what `sboot test` says below full marks when what is tested is a copy of her folder and a
+// link in her folder is not in it; "" otherwise. The copy is `run`'s (cache.go copyOSTree; G7191), or the
+// one the engine builds a trail lab from, on every computer (G7991). That one is made after sboot's own
+// build, which reads her folder through the linked `os`: when it failed there was no copy, and there is no
+// note. A refusal by the engine keeps it, though one made at resolve comes before the copy too. sboot does not know whether
+// her code uses the link: hence "if". Not seen: a link below src/target/, which the copy enters and
+// notPlain does not (G7990).
+func leftOutNote(r repo, run, stage string, buildFailed bool) string {
+	if st, err := os.Lstat(filepath.Join(run, stagedTree)); (err != nil || !st.IsDir()) && (buildFailed || !trailLab(run, stage)) {
+		return "" // a link to her folder, a junction too: nothing was left out
+	}
+	source, folders, links, _ := byKind(notPlain(r.osDir()))
+	left := slices.DeleteFunc(slices.Concat(source, folders, links), func(u unsent) bool { return !u.link })
+	if len(left) == 0 {
+		return ""
+	}
+	itself := "file or folder"
+	switch {
+	case slices.ContainsFunc(left, func(u unsent) bool { return u.dead }):
+	case !slices.ContainsFunc(left, func(u unsent) bool { return u.folder }):
+		itself = "file"
+	case !slices.ContainsFunc(left, func(u unsent) bool { return !u.folder }):
+		itself = "folder"
+	}
+	are, uses := " are links", "one"
+	if len(left) == 1 {
+		are, uses = " is a link", "it"
+	}
+	return unsentNames(r.treeName(), left) + are + ". Here sboot tests a copy of your folder, without links. If your code uses " +
+		uses + ", that is our limit, not your fault: put the " + itself + " itself there and test again."
+}
+
+// neverPacked is a folder a submission leaves out: build output, and git's own.
+func neverPacked(dir string) bool { return dir == "target" || dir == ".git" }
+
+// treeRoot is the folder a source folder really is: the learner may keep it elsewhere and leave a
+// link in its place, and a walk does not enter a link it is handed (G7211). filepath.EvalSymlinks
+// goes through a symbolic link and stops at a Windows junction, which os.Readlink reads.
+func treeRoot(dir string) string {
+	if to, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = to
+	}
+	if st, err := os.Lstat(dir); err == nil && isLink(st.Mode()) {
+		if to, err := os.Readlink(dir); err == nil {
+			if !filepath.IsAbs(to) {
+				to = filepath.Join(filepath.Dir(dir), to)
+			}
+			return to
+		}
+	}
+	return dir
+}
+
+// tooWide: her source folder is a link that leads to her home folder, to the folder her project
+// is in, or above either. Packing that would send private files.
+func tooWide(r repo) bool {
+	st, err := os.Lstat(r.osDir())
+	if err != nil || !isLink(st.Mode()) {
+		return false
+	}
+	root := treeRoot(r.osDir())
+	home, err := os.UserHomeDir()
+	return within(r.dir, root) || err == nil && within(home, root)
+}
+
 // tarGzDir packages a directory (source only: build artifacts excluded).
 func tarGzDir(dir string) ([]byte, error) { return tarGzDirSep(dir, filepath.Separator) }
 
@@ -3218,10 +3942,18 @@ func tarGzDir(dir string) ([]byte, error) { return tarGzDirSep(dir, filepath.Sep
 // "/" — i.e. on every machine this is developed and per-PR-tested on. Nothing but a test
 // passes anything other than filepath.Separator.
 func tarGzDirSep(dir string, sep rune) ([]byte, error) {
+	archive, _, err := packTree(dir, sep)
+	return archive, err
+}
+
+// packTree is the archive, and the sha256 of each file in it by its name there.
+func packTree(dir string, sep rune) (archive []byte, packed map[string][sha256.Size]byte, err error) {
+	dir = treeRoot(dir)
+	packed = map[string][sha256.Size]byte{}
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -3240,7 +3972,7 @@ func tarGzDirSep(dir string, sep rune) ([]byte, error) {
 			name = strings.ReplaceAll(name, string(sep), "/")
 		}
 		if d.IsDir() {
-			if d.Name() == "target" || d.Name() == ".git" {
+			if neverPacked(d.Name()) {
 				return filepath.SkipDir
 			}
 			return tw.WriteHeader(&tar.Header{
@@ -3259,19 +3991,20 @@ func tarGzDirSep(dir string, sep rune) ([]byte, error) {
 		}); err != nil {
 			return err
 		}
+		packed[name] = sha256.Sum256(data)
 		_, err = tw.Write(data)
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := tw.Close(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := gz.Close(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), packed, nil
 }
 
 func indent(s, prefix string) string {
@@ -3293,5 +4026,5 @@ func deref(p *int) int {
 func printWorkspaceReady(abs, course, specTree string) {
 	fmt.Printf("\n── your workspace is ready: %s\n", abs)
 	fmt.Printf("   %s/ is yours. sboot.toml says which course this is.\n", treeOr(specTree))
-	fmt.Printf("   Publishing this repo publishes %s and nothing else.\n", treeSubject(course))
+	fmt.Printf("   Publishing this repo publishes %s and the starter code it grew from.\n", treeSubject(course))
 }

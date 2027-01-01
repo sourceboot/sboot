@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -108,7 +109,9 @@ func fetchCatalog() ([]catalogCourse, error) {
 // catalog returns the freshest catalog it can: the platform's, cached on the way
 // through, else the cache, else nothing. `src` is "server" | "cache" | "none".
 func catalog(st *guidanceState) (courses []catalogCourse, src string) {
-	if cs, err := fetchCatalog(); err == nil {
+	if cs, err := fetchCatalog(); err == nil && strayed {
+		return cs, "server" // shown, and not kept
+	} else if err == nil {
 		st.setCatalog(&catalogCache{Courses: cs, SyncedAt: time.Now().UTC().Format(time.RFC3339)})
 		return cs, "server"
 	} else {
@@ -210,7 +213,29 @@ type completionsData struct {
 	// unscoped (filtered per course by syncFromAttempts, as the rows are). nil when
 	// the platform sent no such key (one from before #31): unknown, not none.
 	passed *[]passedSubmission
+	// The labs of the course asked about that the account's plan holds shut: the platform's own
+	// answer to "may this account download that lab's tests", for every lab it lists. nil when it
+	// sent no such key (an unscoped answer, a course it does not serve this account, a platform
+	// from before 2026-11-24): not known.
+	locks *[]planLock
 }
+
+// planLock is one entry of the answer's `locks` (platform/lib/access.ts courseLocks).
+type planLock struct {
+	StageID string `json:"stage_id"`
+	Lock    string `json:"lock"`   // "plan" or "lapsed" so far (planLock.shuts)
+	Reason  string `json:"reason"` // the sentence that lab's 403 carries
+}
+
+// completionsAsked: this process has asked for a course's progress, whatever came back.
+var completionsAsked = map[string]bool{}
+
+// completionsTimeout bounds that question; before a run, in the clean-up (askLocks) and when a submit
+// that passed asks again it is shorter.
+var completionsTimeout = 10 * time.Second
+
+// lastAnswer keeps each course's last scoped completions answer of this process (tidyCourse).
+var lastAnswer = map[string]*completionsData{}
 
 // passedSubmission is one stage's newest PASSED official grade, as GET
 // /api/v1/completions appends it (2026-10-16, sprint 3 #31, ledger G972): the
@@ -240,7 +265,8 @@ func fetchCompletions(course string) (*completionsData, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := send(&http.Client{Timeout: 10 * time.Second}, req)
+	completionsAsked[course] = true
+	resp, err := send(&http.Client{Timeout: completionsTimeout}, req)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +275,7 @@ func fetchCompletions(course string) (*completionsData, error) {
 		User     string              `json:"user"`
 		Attempts []attemptRow        `json:"attempts"`
 		Passed   *[]passedSubmission `json:"passed_submissions"`
+		Locks    *[]planLock         `json:"locks"`
 		Err      string              `json:"error"`
 	}
 	decodeErr := json.NewDecoder(resp.Body).Decode(&r)
@@ -264,7 +291,14 @@ func fetchCompletions(course string) (*completionsData, error) {
 	if decodeErr != nil {
 		return nil, fmt.Errorf("HTTP %d: %w", resp.StatusCode, decodeErr)
 	}
-	d := &completionsData{handle: r.User, passed: r.Passed}
+	if strayed {
+		return nil, &apiError{status: resp.StatusCode, msg: "unexpected response"}
+	}
+	progressAsked = true
+	if r.User != "" {
+		noteSignIn()
+	}
+	d := &completionsData{handle: r.User, passed: r.Passed, locks: r.Locks}
 	for _, a := range r.Attempts {
 		if course != "" && a.course() != course {
 			continue
@@ -273,6 +307,15 @@ func fetchCompletions(course string) (*completionsData, error) {
 			continue
 		}
 		d.attempts = append(d.attempts, a)
+	}
+	if course != "" {
+		lastAnswer[course] = d
+		if d.locks != nil {
+			delete(planShut, course)
+			for _, l := range *d.locks {
+				heardLock(course, l)
+			}
+		}
 	}
 	return d, nil
 }
@@ -393,6 +436,17 @@ func courseProgress(st *guidanceState, course string) (cs *courseSync, src strin
 	return nil, "none", err
 }
 
+// cachedHints is the cached spec's hints.json, or nil: no spec cached, no hints
+// published, or a file that does not parse. Reads the cache only, like the rest
+// of this screen.
+func cachedHints(course, stage string) *hintsFile {
+	s, ok := cachedSpec(course)
+	if !ok {
+		return nil
+	}
+	return loadHintsFile(s.dir, stage)
+}
+
 // ── the lab list (the spec manifest) ────────────────────────────────────────────
 
 type labInfo struct {
@@ -459,6 +513,35 @@ func manifestLabs(course string) ([]labInfo, string, error) {
 	return labs, m.Title, nil
 }
 
+// labListOld holds each course whose lab list could not be asked for again in this process (labsNow).
+var labListOld = map[string]bool{}
+
+// labsNow is the lab list once more, when nothing on it is left for her: a lab may have opened since
+// the list was stored, and no bare command would ever hear of it (G6999). Asked once in a process, for
+// lockTimeout at most, and only when the platform has just answered her progress (src): somebody with
+// a lab to do makes no request here. Any answer that is no list leaves the stored one, and is said.
+// It reads: what stores a new version is the download that follows, as for any lab (prepareSpec).
+func labsNow(course string, labs []labInfo, title string, cs *courseSync, src string) ([]labInfo, string) {
+	_, fetched := fetchedManifest[course]
+	if src != "server" || strayed || fetched || labListOld[course] || slices.ContainsFunc(labs, func(l labInfo) bool {
+		_, done := cs.Verified[l.Stage]
+		return l.Live && !done
+	}) {
+		return labs, title
+	}
+	defer func(d time.Duration) { manifestTimeout = d }(manifestTimeout)
+	manifestTimeout = lockTimeout
+	m, err := fetchManifest(course)
+	if err != nil || strayed || len(m.Labs) == 0 {
+		debugf("the lab list was not had again (%v)", err)
+		labListOld[course] = true
+		return labs, title
+	}
+	labs = labsFromManifest(m)
+	memoManifest(course, labs, m.Title)
+	return labs, m.Title
+}
+
 // isWelcomeLab: a `00-*` stage is the course's welcome/setup lab (ux-plan §14)
 // — always free, outside the marketed lab count and outside every "N of M"
 // numerator. It still occupies its place in the lab ORDER (it is the fresh
@@ -468,6 +551,13 @@ func manifestLabs(course string) ([]labInfo, string, error) {
 // show "1 of 2 live labs verified" with `00 welcome ✓ verified` dim above.
 func isWelcomeLab(stage string) bool {
 	return strings.HasPrefix(stage, "00-")
+}
+
+// closedSetup: a setup lab that is not live, and that she has not verified, is nothing to come
+// (os-rust's 00, G6998). It is outside every count already; it is never the next lab and has no row.
+func closedSetup(l labInfo, verified map[string]string) bool {
+	_, done := verified[l.Stage]
+	return isWelcomeLab(l.Stage) && !l.Live && !done
 }
 
 // labNumber is the leading digits of a stage id ("02-glass-cockpit" → "02").
@@ -500,24 +590,51 @@ func labTitle(course, stage string) string {
 }
 
 // resolveStageArg maps an explicit stage argument onto the manifest's id, by the
-// same rule the engine uses (exact id, else the lab number). Purely cosmetic —
-// the engine still owns real resolution — so an unknown arg passes through.
+// same rule the engine uses (exact id, else the lab number). An unknown arg passes
+// through, and the spec fetch refuses it by name (cache.go ensureSpec).
+//
+// THE NUMBER ALONE IS NOT ONLY A CACHE LOOKUP (G4620, sboot-v0.25.0). The lab list
+// is read off this machine's cache first, so naming a lab costs no request; but a
+// number the cached list cannot map — nothing downloaded yet, or a lab published
+// since the last download — passed through as "04", and the spec fetch then refused
+// it ("course … has no lab \"04\"") where the full id downloads the lab and grades.
+// Such a number asks the platform's lab list (the same GET the spec fetch makes
+// next), and that list is kept for the rest of this run. Offline, or when the
+// platform does not answer, it passes through as before.
 func resolveStageArg(course, arg string) (string, string) {
 	labs, _ := cachedLabsInfo(course)
+	if stage, title, ok := matchStageArg(labs, arg); ok {
+		return stage, title
+	}
+	if arg != "" && labNumber(arg) == arg {
+		if m, err := fetchManifest(course); err == nil {
+			fresh := labsFromManifest(m)
+			memoManifest(course, fresh, m.Title)
+			if stage, title, ok := matchStageArg(fresh, arg); ok {
+				return stage, title
+			}
+		}
+	}
+	return arg, ""
+}
+
+// matchStageArg is resolveStageArg's rule over one lab list: the exact id, else
+// the lab of that number.
+func matchStageArg(labs []labInfo, arg string) (string, string, bool) {
 	for _, l := range labs {
 		if l.Stage == arg {
-			return l.Stage, l.Title
+			return l.Stage, l.Title, true
 		}
 	}
 	if n := labNumber(arg); n != "" {
 		for _, l := range labs {
 			if strings.TrimLeft(labNumber(l.Stage), "0") == strings.TrimLeft(n, "0") &&
 				(arg == n || strings.HasPrefix(l.Stage, n)) {
-				return l.Stage, l.Title
+				return l.Stage, l.Title, true
 			}
 		}
 	}
-	return arg, ""
+	return "", "", false
 }
 
 // ── the current lab ─────────────────────────────────────────────────────────────
@@ -525,7 +642,7 @@ func resolveStageArg(course, arg string) (string, string) {
 // frontierInfo describes "every live lab is verified": what comes next (possibly
 // nothing listed) and the live/listed counts for the message.
 type frontierInfo struct {
-	next   *labInfo // the first unverified lab of any liveness, nil if none listed
+	next   *labInfo // the first unverified lab, which is not live; nil if none is listed. Not a closedSetup
 	live   int
 	listed int
 }
@@ -534,14 +651,20 @@ type frontierInfo struct {
 // Returns exactly one of lab (ok) or fr (frontier). err covers "cannot know":
 // no lab list reachable, or no progress source at all.
 func currentLab(st *guidanceState, course string) (lab labInfo, fr *frontierInfo, src string, err error) {
-	labs, _, err := manifestLabs(course)
+	labs, title, err := manifestLabs(course)
 	if err != nil {
 		return labInfo{}, nil, "", fmt.Errorf("cannot fetch the lab list for %s (%v)", course, err)
 	}
-	cs, src, _ := courseProgress(st, course)
+	cs, src, fetchErr := courseProgress(st, course)
 	if cs == nil {
-		return labInfo{}, nil, src, fmt.Errorf("cannot tell which lab is current: no progress is cached and the platform is unreachable")
+		why := "is unreachable"
+		var ae *apiError
+		if errors.As(fetchErr, &ae) {
+			why = fmt.Sprintf("answered HTTP %d", ae.status)
+		}
+		return labInfo{}, nil, src, fmt.Errorf("cannot tell which lab is current: no progress is cached and the platform %s", why)
 	}
+	labs, _ = labsNow(course, labs, title, cs, src)
 	live := 0
 	for _, l := range labs {
 		if l.Live {
@@ -558,7 +681,7 @@ func currentLab(st *guidanceState, course string) (lab labInfo, fr *frontierInfo
 	}
 	f := &frontierInfo{live: live, listed: len(labs)}
 	for i, l := range labs {
-		if _, done := cs.Verified[l.Stage]; !done {
+		if _, done := cs.Verified[l.Stage]; !done && !closedSetup(l, cs.Verified) {
 			f.next = &labs[i]
 			break
 		}
@@ -629,14 +752,17 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 		// platform that ANSWERED is not unreachable (QA WK1-C-1, G915 — G721's
 		// class): a 401 is a machine with no login, and its next move is the login.
 		why := "no lab list cached and the platform is unreachable"
-		next := fmt.Sprintf("sboot fetch %s          # once online — cached labs still grade offline", r.course)
+		next := "sboot test                # once you are connected"
 		var ae *apiError
 		if errors.As(err, &ae) {
 			why = "no lab list cached (the platform answered: " + serverMessage(ae.msg) + ")"
-			next = fmt.Sprintf("sboot fetch %s", r.course)
+			next = "sboot test"
 			if ae.status == http.StatusUnauthorized {
 				why = "no lab list cached (not signed in)"
 				next = "sboot login               # then bare sboot shows your labs"
+				if refusedVariable() {
+					next = freshTokenWay()
+				}
 			}
 		}
 		if jsonOut {
@@ -654,6 +780,7 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 	if cs == nil {
 		cs = &courseSync{Verified: map[string]string{}}
 	}
+	labs, title = labsNow(r.course, labs, title, cs, src)
 
 	// Marketed counters — welcome labs are outside every numerator (§14). The
 	// row list below still shows them; only the counting skips them.
@@ -677,7 +804,7 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 	var frontierNext *labInfo
 	if current == nil {
 		for i, l := range labs {
-			if _, done := cs.Verified[l.Stage]; !done {
+			if _, done := cs.Verified[l.Stage]; !done && !closedSetup(l, cs.Verified) {
 				frontierNext = &labs[i]
 				break
 			}
@@ -777,6 +904,9 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 			}
 		}
 	}
+	if labListOld[r.course] { // her progress answered and the list did not (G6999)
+		suffix += " · lab list as of last sync"
+	}
 	counts := fmt.Sprintf("%d of %d live labs verified", verifiedLive, live)
 	if verifiedLive == live && live > 0 {
 		counts = p(ansiGreen, counts)
@@ -785,6 +915,9 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 
 	width := 4
 	for _, l := range labs {
+		if closedSetup(l, cs.Verified) {
+			continue
+		}
 		if n := len(labNumber(l.Stage)) + 1 + len(labSlug(l.Stage)); n > width {
 			width = n
 		}
@@ -795,6 +928,9 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 	hidden := 0
 	for i := range labs {
 		l := labs[i]
+		if closedSetup(l, cs.Verified) {
+			continue
+		}
 		label := labNumber(l.Stage) + " " + labSlug(l.Stage)
 		_, done := cs.Verified[l.Stage]
 		isCurrent := current != nil && l.Stage == current.Stage
@@ -834,7 +970,23 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 			if lp != "" {
 				status = "last practice " + lp
 				if failing, _ := st.lastFailed(r.course, l.Stage); len(failing) > 0 {
-					status += " — " + p(ansiRed, failing[0]) + " failing"
+					// A run with nothing on the wire names no row (UXL3-1, G2828):
+					// every row failed on that one fact, and `sboot hint` answers
+					// with the course's no-output entry (G2538), so naming the
+					// first row here blamed code that was right. The same predicate
+					// as the hint's target, over the cached spec's hints: with no
+					// such entry both name the first row.
+					//
+					// A run that counted nothing although the kernel printed something
+					// (B115, G4313) names no row either: the engine's run gate failed
+					// every row on one sentence, which the bare hint repeats.
+					if st.countedNothingRun(r.course, l.Stage) != nil {
+						status += " — " + p(ansiRed, "counted nothing")
+					} else if noCheckTarget(st, cachedHints(r.course, l.Stage), r.course, l.Stage, failing) != "" {
+						status += " — " + p(ansiRed, "no check reported")
+					} else {
+						status += " — " + p(ansiRed, failing[0]) + " failing"
+					}
 				}
 			}
 			fmt.Printf("%s %s%s\n", p(ansiAmber, "▸"), p(ansiAmber, padTo(label, width)), status)
@@ -858,7 +1010,11 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 		}
 	}
 	if hidden > 0 || arcTotal > listed {
-		fmt.Printf("  %s\n", p(ansiDim, fmt.Sprintf("⋮  (%d-lab arc — labs open in order)", arcTotal)))
+		arc := fmt.Sprintf("⋮  (%d-lab arc — labs open in order)", arcTotal)
+		if current == nil { // nothing is locked by her, and the line below says the order
+			arc = fmt.Sprintf("⋮  (%d-lab arc)", arcTotal)
+		}
+		fmt.Printf("  %s\n", p(ansiDim, arc))
 	}
 	fmt.Println()
 
@@ -873,15 +1029,29 @@ func repoStatus(st *guidanceState, r repo, jsonOut bool) int {
 		} else {
 			fmt.Printf("stuck: sboot hint · read: %s/courses/%s/stages/%s\n", siteURL(), r.course, current.Stage)
 		}
-	case frontierNext != nil:
-		fmt.Printf("all live labs verified. lab %s is being built — `sboot courses` will show it the day it lands.\n",
-			labNumber(frontierNext.Stage))
-		fmt.Printf("meanwhile: %s            %s\n", p(ansiGreen, "sboot courses"), p(ansiDim, "# the rest of your path"))
 	default:
-		fmt.Println("all listed labs verified — course complete.")
-		fmt.Printf("next: %s            %s\n", p(ansiGreen, "sboot courses"), p(ansiDim, "# the rest of your path"))
+		// Nothing left on this list. The list and the catalogue here can both be old, so this speaks of
+		// the labs on the list and the order labs open in: never that the course is complete, that a lab
+		// is closed or that somebody is building it (G6998; the PM's words, 2026-12-26).
+		lead := "next"
+		switch {
+		case frontierNext != nil:
+			fmt.Printf("lab %s is next; labs open in order as they land.\n", labNumber(frontierNext.Stage))
+			lead = "meanwhile"
+		case !anyVerified(labs, cs.Verified): // an empty list
+		case arcTotal > listed:
+			fmt.Println("all listed labs verified. new labs open in order as they land.")
+			lead = "meanwhile"
+		default:
+			fmt.Println("all listed labs verified. Nice work.")
+		}
+		fmt.Printf("%s: %s            %s\n", lead, p(ansiGreen, "sboot courses"), p(ansiDim, "# the catalog + your progress"))
 	}
 	return 0
+}
+
+func anyVerified(labs []labInfo, verified map[string]string) bool {
+	return slices.ContainsFunc(labs, func(l labInfo) bool { _, done := verified[l.Stage]; return done })
 }
 
 // currentNext is the in-workspace screen's next move on the current lab: `sboot
@@ -1187,21 +1357,21 @@ func runCourses() int {
 
 	if len(cat) == 0 && len(started) == 0 {
 		fmt.Fprintf(os.Stderr, "sboot: the catalog is unreachable and nothing is cached yet.\n")
-		fmt.Fprintf(os.Stderr, "sboot: browse it at %s/courses — `sboot courses` works offline after one sync.\n", siteURL())
+		fmt.Fprintf(os.Stderr, "sboot: browse it at %s/courses\n", siteURL())
 		return 1
 	}
 
-	note := "· cached for offline"
+	note := ""
 	switch {
 	case catSrc == "cache": // the public catalog did not answer either
-		note = "· offline — as of last sync"
+		note = " · offline — as of last sync"
 	case progressSrc == "cache":
-		note = "· " + cacheLabel(fetchErr) // G750
+		note = " · " + cacheLabel(fetchErr) // G750
 	}
 
 	idW, titleW := courseColumns(cat, started)
 	if len(started) > 0 {
-		fmt.Printf("your courses %s\n\n", p(ansiDim, note))
+		fmt.Printf("your courses%s\n\n", p(ansiDim, note))
 		for _, line := range yourCourseRows(p, st, cat, started, idW, titleW) {
 			fmt.Println(line)
 		}
@@ -1224,7 +1394,7 @@ func runCourses() int {
 		return 0
 	}
 
-	fmt.Printf("catalog — %s/courses %s\n\n", siteURL(), p(ansiDim, note))
+	fmt.Printf("catalog — %s/courses%s\n\n", siteURL(), p(ansiDim, note))
 	rows := catalogRows(p, cat, nil, idW, titleW)
 	for _, line := range rows {
 		fmt.Println(line)

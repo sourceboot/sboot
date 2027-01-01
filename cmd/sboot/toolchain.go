@@ -15,7 +15,7 @@
 //
 // The CLI already knew how to answer a toolchain problem — `missingTool` classifies
 // a build command that could not be LAUNCHED, and renderBlockedHint's `toolchain`
-// branch says "this is your machine, not your code" and prints the install line.
+// branch says "That is your machine, not your code" and prints the install line.
 // None of it fired, because cargo launched perfectly well; the missing linker was
 // inside the build's own output, where nothing looked. So this file is the missing
 // CLASSIFIER, not a second printer.
@@ -31,6 +31,7 @@ package main
 
 import (
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 )
@@ -118,6 +119,107 @@ func missingLinker(goos, buildOut string) bool {
 	return false
 }
 
+// ── a Rust too old for the project (G6481, sboot-v0.25.0) ──────────────────────
+//
+// cargo itself refuses, before it compiles a line, and says so in one of three ways.
+// `sboot hint` answers with the versions and what to type, and no hint is spent. It blames
+// nobody: the `rust-version` that asks for more may be one the learner wrote.
+//
+//	since 1.78   error: rustc 1.84.1 is not supported by the following package:
+//	               sys@0.1.0 requires rustc 1.85
+//	before       error: package `sys v0.1.0 (…)` cannot be built because it requires
+//	             rustc 1.85 or newer, while the currently active rustc version is 1.75.0
+//	either       error: failed to parse lock file at: …/Cargo.lock
+//	             Caused by:
+//	               lock file version `4` was found, but this version of Cargo does not
+//	               understand this lock file, perhaps Cargo needs to be updated?
+//
+// The third is what a cargo before 1.78 says of a version 4 Cargo.lock, whatever the
+// project's rust-version is; it names no Rust version, so neither does the answer.
+var (
+	oldRustRe        = regexp.MustCompile(`^rustc (\S+) is not supported by the following packages?:$`)
+	oldRustNeedsRe   = regexp.MustCompile(`(?m)^\s+\S+ requires rustc (\d+(?:\.\d+)*)\s*$`)
+	oldRustOneLineRe = regexp.MustCompile("^package `.+` cannot be built because it requires rustc (\\d+(?:\\.\\d+)*) or newer, while the currently active rustc version is (\\d\\S*)$")
+	oldLockfileRe    = regexp.MustCompile("(?m)^\\s*lock file version `?\\d+`? (?:was found, but this version of Cargo does not understand|requires `-Znext-lockfile-bump`)")
+)
+
+// oldRust is what cargo said of a Rust too old for the project: the version that ran
+// and the one the project needs, each "" when cargo named none.
+type oldRust struct{ have, need string }
+
+// rustTooOld reads that out of a build's output. Only cargo's own refusal counts: the
+// FIRST error, whole and with no source location, so a compile error that says
+// `requires` somewhere is never answered with an update.
+func rustTooOld(buildOut string) (oldRust, bool) {
+	ce, ok := firstCompileError(buildOut)
+	if !ok || ce.Code != "" || ce.Location != "" {
+		return oldRust{}, false
+	}
+	if m := oldRustRe.FindStringSubmatch(ce.Message); m != nil {
+		old := oldRust{have: m[1]}
+		for _, n := range oldRustNeedsRe.FindAllStringSubmatch(ce.Match, -1) {
+			if old.need == "" || versionBelow(threeParts(old.need), threeParts(n[1])) {
+				old.need = n[1]
+			}
+		}
+		return old, true
+	}
+	if m := oldRustOneLineRe.FindStringSubmatch(ce.Message); m != nil {
+		return oldRust{have: m[2], need: m[1]}, true
+	}
+	return oldRust{}, strings.HasPrefix(ce.Message, "failed to parse lock file at:") && oldLockfileRe.MatchString(buildOut)
+}
+
+// threeParts is a rust-version (`1.85` is allowed) as versionBelow reads one.
+func threeParts(v string) string {
+	for strings.Count(v, ".") < 2 {
+		v += ".0"
+	}
+	return v
+}
+
+func isRustTooOld(buildOut string) bool {
+	_, ok := rustTooOld(buildOut)
+	return ok
+}
+
+// what is the fact in one clause.
+func (o oldRust) what() string {
+	switch {
+	case o.have != "" && o.need != "":
+		return "your Rust is " + o.have + ", and this project needs " + o.need + " or newer"
+	case o.have != "":
+		return "your Rust, " + o.have + ", is too old for this project"
+	}
+	return "your Rust is too old for this project"
+}
+
+// oldRustHint is what to type. `rustup update` moves only a Rust that rustup installed,
+// and a machine can hold two, so the other case is always answered as well; `channel` is
+// installHint's. `rustup update` names no channel: it updates every one installed. rustup's
+// installer stops at a Rust that is not its own and asks whether to continue; Enter means no.
+// For a course pinned to a dated Rust it changes nothing; the last item is the way out there.
+func oldRustHint(o oldRust, channel string) []string {
+	which, want := "which cargo", "should print the new version"
+	if hostOS == "windows" {
+		which = "where.exe cargo"
+	}
+	if o.need != "" {
+		want = "should say " + o.need + " or newer"
+	}
+	out := []string{"If your Rust came from rustup, update it:", "  rustup update",
+		"If it came from anywhere else (Homebrew, your system's packages), rustup cannot update it. Get Rust from rustup instead:"}
+	for _, l := range installHint("cargo", channel) {
+		out = append(out, "  "+l)
+	}
+	return append(out,
+		"If the installer says Rust is already installed and asks whether to continue, type y.",
+		"Then open a new terminal. In your course folder, `cargo --version` "+want+".",
+		"If it does not, look at two things:",
+		"  - Another Rust may come first on your PATH. The first line `"+which+"` prints is the one in use. Rustup's normally has `.cargo` or `rustup` in its path. If that first line has neither, uninstall that Rust the way it was installed, then open a new terminal.",
+		"  - The project may ask for a newer Rust than this course uses. If cargo's error names your own package, undo your change to `rust-version` in its `Cargo.toml`. If it names a crate you added, or one that crate brings in, remove the crate you added or use an older version of it.")
+}
+
 // missingDevTools reports whether a command's OWN output is macOS saying the
 // Command Line Tools are not installed.
 //
@@ -177,12 +279,10 @@ func linkerHint(goos string) []string {
 		return []string{
 			"Rust compiles your code and then hands it to your Mac's own linker to finish —",
 			"and macOS ships without one until you install Apple's Command Line Tools:",
+			"  (" + cltInstallNote + ")",
 			"  " + cltInstallLine,
-			// G591 (Puneet's dogfood, 2026-10-06): `xcode-select --install` can
-			// QUEUE rather than install, and this hint fires only on output that
-			// says the Tools are absent NOW — so an earlier run has not finished.
-			"Already ran it? Then it has not finished: the Tools are not installed yet. Look for",
-			"its dialog, or for the download in Software Update. `xcode-select -p` prints a folder once they are in.",
+			cltQueuedNote[0],
+			cltQueuedNote[1],
 		}
 	case "windows":
 		return []string{
@@ -211,15 +311,27 @@ func linkerHint(goos string) []string {
 		return []string{
 			"Rust compiles your code and then hands it to your system's linker to finish —",
 			"and your distribution does not install one by default:",
-			"  " + linuxInstallLine("build-essential") + "     # about 70 MB to download, 230 MB on disk, once",
+			"  (about 70 MB to download, 230 MB on disk, once)",
+			"  " + linuxInstallLine("build-essential"),
 		}
 	}
 }
 
 // cltInstallLine is the one Command Line Tools remedy, printed by the linker hint
 // after a failed build and by `sboot start` before a doomed `git init`
-// (concierge.go localRepoStep) — ONE string so the two cannot quote two sizes.
-const cltInstallLine = "xcode-select --install     # about 2 GB on disk, once per machine; click through the dialog"
+// (concierge.go localRepoStep); cltInstallNote goes on the line above it (G5588).
+// ONE string each, so the two cannot quote two sizes.
+const cltInstallLine = "xcode-select --install"
+const cltInstallNote = "about 2 GB on disk, once per machine; click through the dialog"
+
+// cltQueuedNote follows that line after a failed build, a Rust course's or a C one's.
+// G591 (Puneet's dogfood, 2026-10-06): `xcode-select --install` can QUEUE rather than
+// install, and both hints fire only on output that says the Tools are absent NOW, so an
+// earlier run has not finished.
+var cltQueuedNote = []string{
+	"Already ran it? Then it has not finished: the Tools are not installed yet. Look for",
+	"its dialog, or for the download in Software Update. `xcode-select -p` prints a folder once they are in.",
+}
 
 // tokenSetLine is how to put a pasted token into the environment on THIS shell.
 // PowerShell has no `export` (D-WIN-4, 2026-09-13): a Windows learner who typed the
@@ -241,12 +353,14 @@ func tokenAdvice() string {
 }
 
 // tokenUnsetLine is the other half: how to take a pasted token back out of THIS
-// shell, so `sboot login` can pair. "unset" is prose on PowerShell.
+// shell, so `sboot login` can pair, in its own backticks. "unset" is prose on PowerShell, and
+// Remove-Item is nothing in Command Prompt; which of the two started sboot cannot be told for
+// certain, so both are said (G6994). No space after the `=`: cmd.exe would store it.
 func tokenUnsetLine() string {
 	if hostOS == "windows" {
-		return "Remove-Item Env:SBOOT_TOKEN"
+		return "`Remove-Item Env:SBOOT_TOKEN` (in Command Prompt: `set SBOOT_TOKEN=`)"
 	}
-	return "unset SBOOT_TOKEN"
+	return "`unset SBOOT_TOKEN`"
 }
 
 // ── which package manager, on Linux ────────────────────────────────────────────
@@ -312,6 +426,12 @@ func (m linuxPkgManager) name(pkg string) string {
 // Windows 11 and with current Windows 10, which is the whole installed base this
 // course can reach — and `--id … -e` is the exact-id form, so a learner never gets
 // the interactive "multiple packages matched" prompt.
+//
+// NEVER A GUESS (G6940). It used to answer any other name with `winget install
+// <name>`, and the names here are Debian's. An id joins this map when its manifest
+// folder in github.com/microsoft/winget-pkgs has been read; a name with no id gets a
+// sentence and no command, and a path (the grading engine's, a file `sboot` fetches
+// itself) gets "".
 func windowsInstallLine(pkg string) string {
 	ids := map[string]string{
 		"git":  "Git.Git",
@@ -321,7 +441,27 @@ func windowsInstallLine(pkg string) string {
 	if id, ok := ids[pkg]; ok {
 		return "winget install --id " + id + " -e"
 	}
-	return "winget install " + pkg
+	if strings.ContainsAny(pkg, `/\`) {
+		return ""
+	}
+	return "install `" + pkg + "`, and make sure it is on your PATH"
+}
+
+// qemuOnWSL2 answers a missing QEMU on native Windows (G6939; the PM's words,
+// 2026-12-26). Only a lab that boots a kernel asks for QEMU, and that family's Windows
+// path is WSL2 (wsl2.go); QEMU's own Windows installer also leaves PATH alone.
+func qemuOnWSL2() []string {
+	return []string{
+		"On Windows, do this lab inside WSL2, which gives you Ubuntu Linux.",
+		wsl2InstallStep + " Then restart your computer.",
+		"Open Ubuntu, install `sboot` there, copy your course folder to your home folder there (`~`, never under `/mnt/c`), and carry on from it.",
+	}
+}
+
+// sentToWSL2 reports whether a missing `tool` is answered with qemuOnWSL2. Its callers
+// then leave newTerminalNote out: it would send her back to a native QEMU.
+func sentToWSL2(tool string) bool {
+	return hostOS == "windows" && (tool == emulatorBinary || tool == "qemu")
 }
 
 // newTerminalNote is the sentence Windows needs more than any other platform and

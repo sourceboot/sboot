@@ -6,8 +6,8 @@
 //
 // The course already PROMISES this in lab 00 — "new machine, months from now?
 // install sboot, clone your repo, sign in, you are back" — and until now that
-// promise was four commands the learner had to know, one of which (`sboot fetch`)
-// is plumbing. Worse, none of them ANSWERS the question the learner actually has,
+// promise was four commands the learner had to know, one of which (`sboot fetch`,
+// retired since) was plumbing. Worse, none of them ANSWERS the question the learner actually has,
 // which is not "are the files here" but "does this machine still work". So resume
 // ends by grading the first lab: the only honest evidence that a rebuilt laptop
 // can do the course is a verdict from it.
@@ -37,6 +37,10 @@ import (
 func runResume(arg string) int {
 	dir := arg
 	if isGitURL(arg) {
+		if offline() { // (G5189)
+			fmt.Fprintln(os.Stderr, "sboot: SBOOT_OFFLINE is set — cloning needs the network, so nothing was cloned. Unset it and retry, or clone it yourself and run sboot resume <folder>.")
+			return 2
+		}
 		cloned, err := cloneForResume(arg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
@@ -90,7 +94,9 @@ func runResume(arg string) int {
 		reportSignedOut("sboot resume " + quoteIfSpaced(arg))
 		return 2
 	}
-	fetchTests(course, firstStage)
+	// Refused, the same command later gets the same answer: nothing below says "later" (G6943).
+	refused := refusedForGood(mErr)
+	fetched := fetchTests(course, firstStage, refused)
 	_, haveTests := cachedSpec(course) // where they live is not the learner's to read (G635)
 
 	// Prove it. A resume that printed "you're all set" without running anything
@@ -107,14 +113,21 @@ func runResume(arg string) int {
 		r := repo{dir: abs, course: course, tree: treeFromManifest(abs)}
 		fmt.Println()
 		code = runTestCode(r, firstStage, gradedArgs{})
-	case !haveTests:
-		fmt.Fprintln(os.Stderr, "sboot: the tests are not on this machine yet — run `sboot test` once you can reach the platform.")
+	case refused && !fetched: // fetchTests gave the reason
+	// Names no cause (G6973, the PM's words). fetchTests gave the reason when the tests could not be
+	// fetched. With the tests here it usually says nothing, but not always: our question for the lab
+	// list lost, its own answered "this sboot is too old", and a note is above although they are here.
+	// Refused, with the tests here, it says nothing either: only that no lab was tested is known (G6996).
 	default:
-		fmt.Fprintln(os.Stderr, "sboot: no live lab to check against — `sboot test` when you are back online.")
+		fmt.Fprintln(os.Stderr, "sboot: `sboot resume` tested no lab this time, so it has not checked that this machine can run the course.")
 	}
 
 	fmt.Println()
-	fmt.Printf("you are back. work in %s and run %s.\n", abs, painter(os.Stdout)(ansiGreen, "sboot test"))
+	if refused && !fetched { // `sboot test` would be refused in the same words
+		fmt.Printf("your files are in %s.\n", abs)
+	} else {
+		fmt.Printf("you are back. work in %s and run %s.\n", abs, painter(os.Stdout)(ansiGreen, "sboot test"))
+	}
 	origin, hasOrigin := existingRemote(abs)
 	rememberWorkspace(course, abs, origin)
 	if !hasOrigin {
@@ -222,7 +235,7 @@ func innerWorkspace(dir string) string {
 //
 //   - `sboot start` on a course it has a record for, before it unpacks a fresh copy;
 //   - `sboot test` in a workspace that is still exactly the starter, on an account
-//     that has already verified labs in the course (a fresh scaffold graded against
+//     that has verified a lab after 00-welcome (a fresh scaffold graded against
 //     a later lab fails, and the honest reason is "this is not your code").
 //
 // WHAT IT NEVER DOES: restore anything. The way back it names is the learner's own
@@ -375,47 +388,72 @@ func earlierWork(w io.Writer, rec *workspaceRecord, course, here string) bool {
 	if !said {
 		return false
 	}
-	// Each line is a way on by itself, so a second one says "or": read top to
-	// bottom, `cd <keep>` and then a clone would land inside the old workspace.
-	fmt.Fprintln(w, "   to carry on from your own code rather than a fresh starter:")
-	or := ""
-	if keep != "" {
-		fmt.Fprintf(w, "     cd %s\n", quoteIfSpaced(keep))
-		or = "or: "
-	}
-	beside := besideStarter(here)
-	if rec.Remote != "" {
-		fmt.Fprintf(w, "     %s%s\n", or, ownCodeLine(rec.Remote, course, beside))
-	}
+	// The two ways on are apart, under an "or": read top to bottom, `cd <keep>`
+	// and then a clone would land inside the old workspace.
 	if keep == "" && rec.Remote == "" {
-		fmt.Fprintf(w, "     %s   # if you pushed it with `sboot repo`\n", ownCodeLine(repoURLPlaceholder, course, beside))
+		ownCodeUnrecorded(w, course, here)
+		return true
+	}
+	fmt.Fprintln(w, "   to carry on from your own code rather than a fresh starter:")
+	if keep != "" {
+		printCommands(w, "     ", "cd "+quoteIfSpaced(keep))
+		if rec.Remote != "" {
+			fmt.Fprintln(w, "   or, with a new copy from your repo:")
+		}
+	}
+	if rec.Remote != "" {
+		printCommands(w, "     ", ownCodeLines(rec.Remote, course, besideStarter(here))...)
 	}
 	return true
 }
 
 // repoURLPlaceholder stands for the learner's repo when this machine recorded none.
-const repoURLPlaceholder = "<your repo's url>"
+// No `<…>` and no apostrophe: a shell redirects on the one and waits at `quote>` for
+// the other (G5588). repoURLNote goes above the commands that hold it.
+const (
+	repoURLPlaceholder = "YOUR-REPO-URL"
+	repoURLNote        = "(" + repoURLPlaceholder + " is your repo's address on GitHub: put yours in before you run these)"
+)
 
-// ownCodeLine is the way back to the learner's own repo as ONE command that works
-// from the folder it is printed in (#157 review). `sboot resume <url>` clones into
+// printCommands prints commands the learner types: one to a line, nothing else on
+// the line (G5586). No separator joins two commands in every shell: Windows
+// PowerShell 5.1 has no `&&`, cmd.exe has no `;` and hands it to the program, and
+// after `;` the second runs though the first failed. Nor is a trailing `# note`
+// safe: interactive zsh runs it as arguments. A note goes on the line above.
+func printCommands(w io.Writer, indent string, commands ...string) {
+	for _, c := range commands {
+		fmt.Fprintf(w, "%s%s\n", indent, c)
+	}
+}
+
+// ownCodeUnrecorded is the way back for a machine that recorded no remote, so only
+// the learner knows whether there is a repo to clone.
+func ownCodeUnrecorded(w io.Writer, course, starter string) {
+	fmt.Fprintln(w, "   to carry on from your own code rather than a fresh starter, if you pushed it with `sboot repo`:")
+	fmt.Fprintln(w, "   "+repoURLNote)
+	printCommands(w, "     ", ownCodeLines(repoURLPlaceholder, course, besideStarter(starter))...)
+}
+
+// ownCodeLines is the way back to the learner's own repo as commands that work
+// from the folder they are printed in (#157 review). `sboot resume <url>` clones into
 // a folder named after the repo, and `sboot repo` names the repo sourceboot-<course>
 // — the folder `sboot start` unpacks the starter into — so a bare `sboot resume
 // <url>` next to the starter is refused ("already exists and is not empty"), and
 // one typed inside it clones a folder deep, into the starter's own repo. So the
 // clone gets a name of its own, my-<course>, in `beside` (the folder holding the
 // starter; "" when that is where the learner already is), and resume takes the
-// folder. No new flag: two commands the learner has, in the order that works.
-func ownCodeLine(url, course, beside string) string {
+// folder. No new flag: commands the learner has, in the order that works.
+func ownCodeLines(url, course, beside string) []string {
 	dir := "my-" + course
-	line := "git clone " + url + " " + dir + " && sboot resume " + dir
+	lines := []string{"git clone " + url + " " + dir, "sboot resume " + dir}
 	if beside != "" {
-		line = "cd " + quoteIfSpaced(beside) + " && " + line
+		lines = append([]string{"cd " + quoteIfSpaced(beside)}, lines...)
 	}
-	return line
+	return lines
 }
 
 // besideStarter is the folder that holds `starter` — the folder the clone in
-// ownCodeLine goes to — or "" when that is the current folder (or cannot be told).
+// ownCodeLines goes to — or "" when that is the current folder (or cannot be told).
 func besideStarter(starter string) string {
 	if starter == "" {
 		return ""
@@ -468,12 +506,15 @@ func looksFresh(dir, course string) bool {
 // is still the starter, on an account that has already verified labs here, will
 // fail a later lab for a reason that is not the learner's code.
 //
+// 00-welcome alone does not count (G7216): it asks for no code, so right after it
+// an untouched starter is the learner's own folder and there is no earlier work.
+//
 // The verified labs must be the SIGNED-IN account's: a cache another account
 // synced on this machine says nothing about this one (G601). A cache or a login
 // with no handle cannot say whose progress it is, and stays quiet — mergeSync's rule.
 func freshScaffoldNote(w io.Writer, st *guidanceState, r repo) {
 	cs := st.Sync[r.course]
-	if cs == nil || len(cs.Verified) == 0 || cs.Handle == "" {
+	if cs == nil || !verifiedPastWelcome(cs.Verified) || cs.Handle == "" {
 		return
 	}
 	if c := loadCredentials(); c == nil || c.Handle != cs.Handle {
@@ -485,10 +526,22 @@ func freshScaffoldNote(w io.Writer, st *guidanceState, r repo) {
 	fmt.Fprintf(w, "note: this workspace looks fresh — nothing has changed since the starter, and this account\n")
 	fmt.Fprintf(w, "      has already verified labs in %s. Each lab builds on your code from the labs before it.\n", r.course)
 	if !earlierWork(w, st.Workspaces[r.course], r.course, r.dir) {
-		fmt.Fprintln(w, "   to carry on from your own code rather than a fresh starter:")
-		fmt.Fprintf(w, "     %s   # if you pushed it with `sboot repo`\n", ownCodeLine(repoURLPlaceholder, r.course, besideStarter(r.dir)))
+		ownCodeUnrecorded(w, r.course, r.dir)
 	}
 	fmt.Fprintln(w)
+}
+
+// welcomeStage is the setup lab's id, the same in every course that has one.
+const welcomeStage = "00-welcome"
+
+// verifiedPastWelcome reports whether any lab but the setup lab is verified.
+func verifiedPastWelcome(verified map[string]string) bool {
+	for stage := range verified {
+		if stage != welcomeStage {
+			return true
+		}
+	}
+	return false
 }
 
 // rememberWorkspace records a workspace (and its origin, if any) in its own

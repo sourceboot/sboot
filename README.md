@@ -1,8 +1,8 @@
 # sboot
 
 The command-line tool for [SourceBoot](https://sourceboot.com) — a learn-by-building
-platform where you write real systems (an operating system, a database, a distributed
-messenger) rather than watching someone else write them.
+platform where you write real systems (an operating system, a reader for SQLite files)
+rather than watching someone else write them.
 
 `sboot` is how you work: it sets up a lab, runs the tests **on your machine**, and
 submits a run for an official grade.
@@ -19,28 +19,31 @@ Or with Go:
 go install github.com/sourceboot/sboot/cmd/sboot@latest
 ```
 
-Binaries for linux, macOS and Windows (amd64 + arm64) are on the
+Binaries for Linux and macOS (amd64 and arm64) and Windows (amd64) are on the
 [releases page](https://github.com/sourceboot/sboot/releases), with `SHA256SUMS`.
 
 ## Use
 
 ```sh
 sboot start os-rust        # create your workspace and fetch the first lab's tests
-sboot test 01-boot         # build, boot it in QEMU, grade it — locally, offline
-sboot submit 01-boot       # the official run; records a verified completion
+sboot test 01-boot         # build it, boot it in QEMU, grade it on your machine
+sboot submit 01-boot       # the official run; then press Complete on its page
 sboot where                # where your repo, tests and grader live
 sboot debug 04-debugging   # boot frozen, waiting for a debugger on :1234
 sboot version
 ```
 
 `sboot test` needs the lab's own toolchain (for the OS course: rustup, nasm, qemu).
-`sboot --help` lists every flag and environment variable.
+`sboot help --all` lists the commands, flags and environment variables.
 
 ## How it works
 
-**Grading runs on your machine.** `sboot test` builds your code, boots it, and checks
-what it actually did — no upload, no network, no account needed once a lab's tests are
-cached. That is why the loop is fast and works on a plane.
+**Practice is graded on your machine.** `sboot test` builds your code, runs it, and
+checks what it actually did. `sboot test` never sends your source; `sboot submit` does.
+When you are online, `sboot test` asks the platform which tests to use; when you are
+also signed in, it records the run on your account: the score, and which checks passed.
+Once a lab's tests are on your machine it also works with no network, and that run is
+not recorded. `SBOOT_OFFLINE=1` keeps it that way.
 
 **The grader itself is a separate program.** `sboot` downloads `sboot-judge` for your
 platform alongside a course's tests, checks it against a published SHA-256 before
@@ -61,9 +64,10 @@ kernel plus your commits reads as "I wrote a kernel."
 ## About this repository
 
 This is the CLI only, mirrored from a private monorepo that also holds the course
-content and grading rubrics. Issues and pull requests are welcome here; note that
-changes are merged upstream first and mirrored back, so a PR may land as an equivalent
-commit rather than a merge.
+content and grading rubrics. Pull requests are welcome here; changes are merged
+upstream first and mirrored back, so a PR may land as an equivalent commit rather than
+a merge. To report a problem, sign in with GitHub on
+[the feedback page](https://sourceboot.com/feedback).
 
 MIT licensed — see [LICENSE](LICENSE). What is NOT here: the grading engine
 (`sboot-judge`, fetched per platform and separately licensed) and the course content —

@@ -29,6 +29,10 @@ import (
 // the refusal cannot say two things.
 const wsl2Line = "On Windows this course runs inside WSL2: `wsl --install`, reboot, open Ubuntu, then follow the Linux steps; keep the workspace under `~`, never `/mnt/c`."
 
+// wsl2InstallStep is how WSL2 is installed: one sentence, printed by the refusal below
+// and by the answer to a missing QEMU on native Windows (toolchain.go qemuOnWSL2).
+const wsl2InstallStep = "Run `wsl --install` in PowerShell opened as an administrator."
+
 // windowsWSL2 is the only manifest value that stops a command (platform
 // lib/content.ts WINDOWS_MODES).
 const windowsWSL2 = "wsl2"
@@ -75,7 +79,7 @@ func wsl2Stops(mode string) bool {
 func reportWSL2(w io.Writer, course, nothing string) {
 	fmt.Fprintf(w, "sboot: %s runs inside WSL2 on Windows, and this is native Windows — %s.\n", course, nothing)
 	fmt.Fprintf(w, "  %s\n", wsl2Line)
-	fmt.Fprintln(w, "  Run `wsl --install` in PowerShell opened as an administrator.")
+	fmt.Fprintln(w, "  "+wsl2InstallStep)
 	fmt.Fprintln(w, "  `sboot login` prints its link inside Ubuntu: open it in your Windows browser.")
 	fmt.Fprintf(w, "  the setup steps: %s/courses/%s/stages/00-welcome\n", siteURL(), course)
 }

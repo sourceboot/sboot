@@ -35,8 +35,8 @@ var commandTable = []commandSpec{
 	{"reveal", []string{"--yes"}},
 	{"logout", nil},
 	{"whoami", nil},
+	{"run", nil},
 	{"debug", nil},
-	{"fetch", nil},
 	{"where", nil},
 	{"upgrade", []string{"--force"}},
 	{"update", []string{"--force"}}, // the alias the dispatcher answers (G752)

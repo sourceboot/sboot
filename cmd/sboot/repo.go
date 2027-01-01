@@ -43,6 +43,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,6 +61,8 @@ type repo struct {
 	dir    string // absolute path to the repo root
 	course string // course id, from sboot.toml (or an env override)
 	tree   string // the learner's source dir, from sboot.toml; "" means defaultTree
+	// submit's: her source files as a staged copy got them (cache.go copyOSTree); empty through a link.
+	copied map[string][sha256.Size]byte
 }
 
 // defaultTree is the learner's source directory when a course does not name one.
@@ -286,8 +290,9 @@ func courseFromManifest(dir string) string {
 // the tarball also means one scaffold serves every course.
 
 // `title` and `firstStage` come from the course's spec manifest, so the README names
-// the course the way the catalog does and points at a lab that actually exists.
-func writeRepoFiles(dir, course, title, firstStage, tree string) error {
+// the course the way the catalog does and points at a lab that actually exists. Without the
+// manifest (`known` false, a repair only) there is no README: it would be a guess (G6662).
+func writeRepoFiles(dir, course, title, firstStage, tree string, known bool) error {
 	for _, f := range []struct {
 		name string
 		body string
@@ -297,6 +302,9 @@ func writeRepoFiles(dir, course, title, firstStage, tree string) error {
 		{".gitignore", gitignore()},
 		{"README.md", readme(course, title, firstStage, tree, buildHint(course, tree))},
 	} {
+		if f.name == "README.md" && !known {
+			continue
+		}
 		p := filepath.Join(dir, f.name)
 		// Never clobber: a learner re-running `sboot start` in a repo they have
 		// edited (or one whose README they rewrote, which is exactly what a good
@@ -375,6 +383,70 @@ build/
 .DS_Store
 *.swp
 `
+}
+
+// ignoreOwnFolders keeps sboot's own folders out of the project's git, when they are inside it
+// (G5217): SBOOT_CACHE_DIR, SBOOT_STATE_DIR or XDG_DATA_HOME can put the course's tests, the
+// engine and the sign-in there, and `git add -A` would take them. Each is one line added at the
+// end of .gitignore under a line that says why; nothing she wrote there is changed.
+func ignoreOwnFolders(dir string) {
+	real := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			p = r
+		}
+		return p
+	}
+	data, _ := cacheDir()
+	state, _ := stateDir()
+	file := filepath.Join(dir, ".gitignore")
+	b, err := os.ReadFile(file)
+	if err != nil && !os.IsNotExist(err) {
+		debugf("%s cannot be read: %v", file, err)
+		return
+	}
+	have := map[string]bool{}
+	for _, line := range strings.Split(string(b), "\n") {
+		have[strings.Trim(strings.TrimSpace(line), "/")] = true
+	}
+	add := ""
+	for _, own := range []string{data, state} {
+		rel, err := filepath.Rel(real(dir), real(own))
+		if own == "" || err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		if rel == "." { // her project is the folder: only what sboot makes in it
+			if own != data {
+				continue
+			}
+			rel = "courses"
+		}
+		rel = regexp.MustCompile(`[\\*?\[]`).ReplaceAllString(filepath.ToSlash(rel), `\$0`)
+		if !have[rel] {
+			have[rel] = true
+			add += "/" + rel + "/\n"
+		}
+	}
+	if add == "" {
+		return
+	}
+	add = "# Added by sboot: its own files, such as the course's tests or your sign-in. Keep them out of git.\n" + add
+	if len(b) > 0 && b[len(b)-1] != '\n' {
+		add = "\n" + add
+	}
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err == nil {
+		_, err = f.WriteString(add)
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil {
+		debugf("%s was not added to: %v", file, err)
+		return
+	}
+	fmt.Fprintln(os.Stderr, "sboot: note: sboot's own files are inside this project, so it added them to the end of .gitignore, to keep them out of your commits.\n"+
+		"sboot: if you committed them before, git still has them: .gitignore does not take them out.")
 }
 
 // The README is ours, and it is also a DISCOVERY SURFACE: this repo is meant to be
@@ -534,25 +606,29 @@ func readme(course, title, firstStage, tree, build string) string {
 	}
 	tree = treeOr(tree)
 	// What the tree holds, in the course's own terms. An OS course keeps the
-	// sentence it has always had; a course that boots nothing gets one that is
-	// true of it, rather than a kernel it will never write (dogfood F00-2).
-	mine := "the boot code, the kernel, and the code that\nmakes them run"
+	// sentence about its kernel; a course that boots nothing gets one that is
+	// true of it, rather than a kernel it will never write (dogfood F00-2). The
+	// README speaks in the learner's name, so it claims the kernel and not the boot
+	// code, which is ours. These sentences are the founder's words (G5435): one text
+	// for every course, frozen in each project a release starts, so nothing in them
+	// may name a file or a place that only one course has.
+	mine := "The kernel under `" + tree + "/` is my work, built lab by lab on " + brandName + "'s\nstarter code."
 	if !courseBoots(course) {
-		mine = "every line of it written by me,\nlab by lab"
+		mine = "Everything under `" + tree + "/` is mine: every line of it written by me,\nlab by lab."
 	}
 	return fmt.Sprintf(`# %[1]s
 
 My work on **%[1]s**, a %[2]s path — you build the real system instead of watching
 someone build it.
 
-Everything under `+"`%[7]s/`"+` is mine: %[8]s.
+%[8]s
 
 %[6]s
 ## Grade it
 
 The course's tests are deliberately **not** in this repo — they live in the %[2]s
-data directory, and the grader is the `+"`sboot`"+` command itself, so this repo stays
-my code and nothing else:
+data directory, and the grader is the `+"`sboot`"+` command itself, so publishing
+this repo publishes none of them:
 
     sboot where           # prints where both live
     sboot test %[3]s    # practice run, as often as you like
@@ -564,7 +640,8 @@ my code and nothing else:
 
 ---
 
-The `+"`%[7]s/`"+` scaffold this started from is MIT-licensed (see LICENSE); the course
-prose, tests and grader are %[2]s's and are not redistributable.
+The `+"`%[7]s/`"+` scaffold this started from is MIT-licensed (see LICENSE), except
+any file in it that is under another licence, which stays under that licence; the
+course prose, tests and grader are %[2]s's and are not redistributable.
 `, title, brandName, firstStage, siteURL(), course, build, tree, mine)
 }

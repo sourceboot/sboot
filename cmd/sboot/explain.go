@@ -99,6 +99,10 @@ func explainOpenChat(course, stage string, ev explainEv) int {
 	if ev.check != "" {
 		fmt.Printf("the link carries your failing check (%s), so the chat starts on it.\n", ev.check)
 	}
+	if offline() { // where --here refuses too (G5187)
+		fmt.Println("SBOOT_OFFLINE is set, so the link was not opened; opening it yourself uses the network.")
+		return 0
+	}
 	fmt.Println("no browser here? `sboot explain --here` answers in this terminal instead.")
 	tryOpen(u)
 	return 0
@@ -263,8 +267,7 @@ func reportExplainRefusal(resp *http.Response) int {
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		fmt.Fprintf(os.Stderr, "sboot: the platform did not accept your token (401: %s).\n", msg)
-		fmt.Fprintln(os.Stderr, "sboot: connect this machine with `sboot login`, or paste a fresh token from")
-		fmt.Fprintf(os.Stderr, "sboot:   %s/account   into SBOOT_TOKEN.\n", siteURL())
+		sayTokenWay("connect this machine")
 	case http.StatusTooManyRequests:
 		fmt.Fprintf(os.Stderr, "sboot: %s\n", msg)
 		if r.Meter != nil {
@@ -294,8 +297,7 @@ func noteFreeLadder(serverMsg string) {
 // this learner is running is provably fine.
 func reportExplainOffline(detail string) {
 	fmt.Fprintln(os.Stderr, "sboot: `sboot explain --here` needs the network — the tutor runs on our side.")
-	fmt.Fprintln(os.Stderr, "sboot: nothing is wrong with your setup: `sboot test` and `sboot hint` keep working offline,")
-	fmt.Fprintln(os.Stderr, "sboot: and the whole written ladder is already on your machine.")
+	fmt.Fprintln(os.Stderr, "sboot: nothing is wrong with your setup: `sboot test` and `sboot hint` still run for the lab you are on.")
 	debugf("explain: %s", detail)
 }
 

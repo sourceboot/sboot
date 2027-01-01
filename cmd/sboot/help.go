@@ -26,9 +26,9 @@ const shortHelpText = `sboot — learn by building
 usage: sboot [command] [args]      bare ` + "`sboot`" + ` shows where you are and what's next
 
   start [course]        create a course workspace and its git repo (no-arg lists the catalog)
-  test [stage]          practice: grade the current lab locally (fast loop, offline-friendly)
+  test [stage]          practice: grade a lab on this machine, as often as you like
   hint [stage] [check]  a hint for a failing check — one hint deeper per run
-  explain [check]       the AI tutor on that check, fed your last run (--here: in this terminal)
+  explain [stage] [check]  the AI tutor on that check, fed your last run (--here: in this terminal)
   submit [stage]        official: check locally first, then upload for the server grade
   courses               the catalog + your progress
   login                 connect this machine to your account
@@ -45,9 +45,9 @@ usage: sboot [command] [args]      bare `+"`sboot`"+` shows where you are and wh
 
 the learner verbs:
   start [course]        create a course workspace and its git repo (no-arg lists the catalog)
-  test [stage]          practice: grade the current lab locally (fast loop, offline-friendly)
+  test [stage]          practice: grade a lab on this machine, as often as you like
   hint [stage] [check]  a hint for a failing check — one hint deeper per run
-  explain [check]       the AI tutor on that check, fed your last run (--here: in this terminal)
+  explain [stage] [check]  the AI tutor on that check, fed your last run (--here: in this terminal)
   submit [stage]        official: check locally first, then upload for the server grade
   courses               the catalog + your progress
   login                 connect this machine to your account (device connect)
@@ -55,11 +55,11 @@ the learner verbs:
   resume <path|url>     pick a course back up on this machine (clones a git URL first)
 
 everything else:
-  reveal [stage]        the course's own solution for a lab — marks it solution-assisted
-  logout                remove the stored login from this machine
+  reveal [stage]        a lab's skeleton (marks it solution-assisted); the full reference after a pass
+  logout                sign this machine out and remove the course files sboot downloaded
   whoami                who the current credential resolves to
+  run [stage]           boot your kernel yourself: its shell here, or a picture of its screen
   debug [stage]         boot this stage under QEMU frozen for a debugger on :1234
-  fetch [course]        download the current lab's tests on purpose (refresh/pre-cache)
   where                 print where your repo, tests and grader live
   upgrade [--force]     upgrade sboot itself to the latest release (runs the installer)
   completion SHELL      print tab completion for zsh, bash, fish or powershell
@@ -67,7 +67,7 @@ everything else:
   help [--all]          this text (also --help, -h)
 
 flags:
-  --force, -f           submit even if the local check fails (submit); go back to an
+  --force, -f           submit a run whose checks failed (submit); go back to an
                         older latest release (upgrade)
   --here                answer in this terminal instead of opening the chat (explain)
   --message, -m TEXT    your question, instead of the one explain composes (explain)
@@ -91,7 +91,8 @@ environment:
   SBOOT_COURSE_DIR   your course repo       (default: walk up from cwd)
   SBOOT_CACHE_DIR    tests + grader cache   (default: the OS data dir)
   SBOOT_STATE_DIR    login + local state    (default: the OS config dir)
-  SBOOT_OFFLINE      set to skip every network call (cached tests still grade)
+  SBOOT_OFFLINE      set to keep sboot off the network: it sends and downloads
+                     nothing, and opens no browser (cached tests still grade)
 `, defaultAPI)
 }
 

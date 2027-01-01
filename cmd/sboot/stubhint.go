@@ -610,19 +610,21 @@ func withOwnStubNote(text, note string) string {
 	return head + "\n\n" + note + "\n\n" + strings.TrimLeft(rest, "\n")
 }
 
-// renderStubHint renders the ask-th step (1-based) of a check's stub ladder.
-func renderStubHint(stage, checkID, where string, e stubEntry, ask int, stuckURL string) string {
+// renderStubHint renders the ask-th step (1-based) of a check's stub ladder. `reveal`
+// is the line past the ladder ends on, "" before a pass (runHint): the skeleton empties
+// test bodies too, so it would show this learner the same `todo!()` and mark the lab
+// (G5041). A skeleton already saved here is still named, since nothing is left to mark
+// (G5065).
+func renderStubHint(stage, checkID, where string, e stubEntry, ask int, stuckURL, reveal string) string {
 	tiers := stubTiers(e)
 	n := len(tiers)
 	if ask > n {
-		return fmt.Sprintf(
+		return withRevealHint(fmt.Sprintf(
 			"[%s · stub] You've seen every written hint for a body that is still `todo!()`.\n"+
 				"── Your last run of this check stopped at `not yet implemented` in %s: write that body,\n"+
 				"   then `sboot test %s` grades the check and `sboot hint %s %s` picks up its own hints.\n"+
-				"── `sboot explain %s` takes it to the AI tutor (or the same chat on this lab's page: %s).\n"+
-				"── Still stuck? `sboot reveal %s` shows the course's own solution for this lab "+
-				"and marks it solution-assisted — it never blocks completing it.",
-			checkID, where, stage, stage, checkID, checkID, stuckURL, stage)
+				"── `sboot explain %s %s` takes it to the AI tutor (or the same chat on this lab's page: %s).",
+			checkID, where, stage, stage, checkID, stage, checkID, stuckURL), reveal)
 	}
 	out := []string{fmt.Sprintf("[hint %d of %d · stub · %s]", ask, n, checkID), ""}
 	if ask == 1 {
@@ -640,7 +642,7 @@ func renderStubHint(stage, checkID, where string, e stubEntry, ask int, stuckURL
 		out = append(out,
 			"that's the last written hint while that body is unwritten. once it is, `sboot test "+stage+"`",
 			"and `sboot hint "+stage+" "+checkID+"` start this check's own hints from the top.",
-			"more help — `sboot explain "+checkID+"` (the AI tutor; `--here` answers in this terminal),",
+			"more help — `sboot explain "+stage+" "+checkID+"` (the AI tutor; `--here` answers in this terminal),",
 			"or the same chat on this lab's page:",
 			"  "+stuckURL)
 	}

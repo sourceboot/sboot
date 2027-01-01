@@ -71,6 +71,11 @@ func runRepo(yes bool, name string) int {
 		fmt.Fprintln(os.Stderr, "sboot: `sboot courses` lists them; `sboot start <id>` begins one.")
 		return 2
 	}
+	// Before any gh or git: even `gh auth status` asks GitHub (G5188).
+	if offline() {
+		fmt.Fprintln(os.Stderr, "sboot: SBOOT_OFFLINE is set — putting this workspace on GitHub needs the network, so nothing was created or pushed. Unset it and run sboot repo again.")
+		return 2
+	}
 	out := os.Stderr
 	repo := name
 	if repo == "" {
@@ -152,25 +157,28 @@ func runRepo(yes bool, name string) int {
 			// (/code-review #61 finding 1 — a switch init would have run it
 			// before the case was read).
 			if devToolsAbsent(hostOS) {
+				fmt.Fprintf(out, "            (%s)\n", cltInstallNote)
 				fmt.Fprintf(out, "     first  %s\n", cltInstallLine)
 				fmt.Fprintf(out, "     then   cd %s\n", quoteIfSpaced(r.dir))
 			} else if name, email := gitIdentity(r.dir); isDir(filepath.Join(r.dir, ".git")) && (name == "" || email == "") {
+				fmt.Fprintln(out, "            (git refuses to commit without these)")
 				fmt.Fprintln(out, "     first  git config --global user.name \"Your Name\"")
-				fmt.Fprintln(out, "            git config --global user.email \"you@example.com\"   # git refuses to commit without these")
+				fmt.Fprintln(out, "            git config --global user.email \"you@example.com\"")
 				fmt.Fprintf(out, "     then   cd %s\n", quoteIfSpaced(r.dir))
 			} else {
 				fmt.Fprintf(out, "     first  cd %s\n", quoteIfSpaced(r.dir))
 			}
-			fmt.Fprintf(out, "            sboot start %s        # makes the local repo and its first commit\n", r.course)
+			fmt.Fprintln(out, "            (makes the local repo and its first commit)")
+			fmt.Fprintf(out, "            sboot start %s\n", r.course)
 			fmt.Fprintln(out, "            (nothing is committed yet, so the two git lines below would fail)")
 		}
 		// The rail pushes COMMITS (PL-3, G466): with changes since the last one it
 		// would have put the starter on GitHub and called it the learner's work, so
 		// the commit is a step of the rail, not a footnote. Asked only with a
 		// HEAD — the no-commit branch above may be a Mac whose git is the shim.
-		commit := ""
+		var commit []string
 		if !noCommit && gitDirty(r.dir) {
-			commit = commitLine("")
+			commit = commitLines("")
 		}
 		printManualRail(out, r.dir, repo, commit, knownGitHubLogin())
 		return 0
@@ -210,7 +218,8 @@ func runRepo(yes bool, name string) int {
 	// gh pushes COMMITS (PL-3, G466). Said before the confirm, with the command,
 	// so a yes is a yes to what will actually land on GitHub.
 	if gitHasHead(r.dir) && gitDirty(r.dir) {
-		fmt.Fprintf(out, "note: you have changes that are not committed, and a push sends commits only — to include them, first:  %s\n", commitLine(""))
+		fmt.Fprintln(out, uncommittedNote)
+		printCommands(out, "  ", commitLines("")...)
 	}
 	if !yes && !interactiveTTY() {
 		fmt.Fprintf(out, "re-run from a terminal (or with --yes) to confirm:\n")
@@ -303,17 +312,19 @@ func ghInstallInline() string {
 // printManualRail is offer (b): the commands, from the right directory, with the
 // one sentence that decides whether the last of them works.
 //
-// `commit` ("" for none) is the command that commits uncommitted work, printed
+// `commit` (nil for none) is the commands that commit uncommitted work, printed
 // after the `cd` and before the push, because `git push` sends commits only.
-func printManualRail(out *os.File, dir, repo, commit, login string) {
-	fmt.Fprintf(out, "     open   https://github.com/new?name=%s        # prefilled; create it private, no README\n", repo)
+func printManualRail(out *os.File, dir, repo string, commit []string, login string) {
+	fmt.Fprintln(out, "            (prefilled; create it private, no README)")
+	fmt.Fprintf(out, "     open   https://github.com/new?name=%s\n", repo)
 	// THE `cd` IS THE BUG THIS EXISTS TO NOT REPEAT (P-12): without it the learner
 	// runs these in the PARENT folder, and the repo they push is their home
 	// directory. `start` has already run `git init` in here, so the rail is two
 	// commands, not five.
 	fmt.Fprintf(out, "     then   cd %s\n", quoteIfSpaced(dir))
-	if commit != "" {
-		fmt.Fprintf(out, "            %s   # git push sends commits only — this one holds your changes\n", commit)
+	if len(commit) > 0 {
+		fmt.Fprintln(out, "            (git push sends commits only: the next two lines commit your changes)")
+		printCommands(out, "            ", commit...)
 	}
 	remote, note := manualRemoteLine(login, repo)
 	fmt.Fprintf(out, "            %s\n", remote)
@@ -408,12 +419,15 @@ func printDevToolsTodo(out *os.File, retry string) {
 	fmt.Fprintln(out, "   git here is Apple's, and this Mac has no Command Line Tools yet — so it cannot run:")
 	// The same line, and the same measured size, as the missing-linker rung in
 	// toolchain.go: it is one install, so it must read as one install.
+	fmt.Fprintf(out, "     (%s)\n", cltInstallNote)
 	fmt.Fprintf(out, "     %s\n", cltInstallLine)
 	// Wrapped by hand at ~85 columns, like the rest of this command's narration.
+	// The last sentence names the languages, not her course: it prints in every course,
+	// and one in Python needs the install for git alone (G7217).
 	fmt.Fprintf(out, "   when it finishes, run `%s` again here — it keeps your\n", retry)
 	fmt.Fprintln(out, "   files and only adds the repository.")
-	fmt.Fprintln(out, "   your files are already on disk, but the course does need that install too: Rust")
-	fmt.Fprintln(out, "   hands your code to the same tools to link it, so the first build stops here too.")
+	fmt.Fprintln(out, "   your files are already on disk, but a course in Rust or C needs that install too:")
+	fmt.Fprintln(out, "   without it, the first build stops here too.")
 }
 
 // gitFailed turns a git command that failed into the answer the reader can act
@@ -561,10 +575,7 @@ func printIdentityTodo(out *os.File, dir, course string) {
 	fmt.Fprintln(out, "   your work is saved, but not committed — git has no name and email yet:")
 	fmt.Fprintln(out, `     git config --global user.name "Your Name"`)
 	fmt.Fprintln(out, "     git config --global user.email you@example.com")
-	// `;` on every OS: Windows PowerShell 5.1 has no `&&` ("The token '&&' is
-	// not a valid statement separator in this version" — Windows lap, 2026-09-23),
-	// and `;` is a statement separator in bash, zsh and PowerShell alike.
-	fmt.Fprintf(out, "     cd %s; git add -A; git commit -m %q\n", quoteIfSpaced(dir), "start "+course)
+	printCommands(out, "     ", "cd "+quoteIfSpaced(dir), "git add -A", fmt.Sprintf("git commit -m %q", "start "+course))
 }
 
 // ── the nudge: your repo has no remote yet ──────────────────────────────────────
@@ -615,6 +626,12 @@ func repoNudge(r repo, stage string, daily bool) {
 		saveQuietly(st)
 	}
 	p := painter(os.Stderr)
+	commitAndPush := func(what string) {
+		fmt.Fprintf(os.Stderr, "%s. To commit your work and put it on GitHub:\n", what)
+		for _, c := range append(commitLines(stage), "sboot repo") {
+			printCommands(os.Stderr, "  ", p(ansiGreen, c))
+		}
+	}
 	if !gitHasHead(r.dir) {
 		// Which of the two reasons it is decides which commands close it, and the
 		// identity one is the common case: it is the branch `start` takes.
@@ -622,8 +639,7 @@ func repoNudge(r repo, stage string, daily bool) {
 			printIdentityTodo(os.Stderr, r.dir, r.course)
 			return
 		}
-		fmt.Fprintf(os.Stderr, "nothing is committed here yet — %s, then %s\n",
-			p(ansiGreen, commitLine(stage)), p(ansiGreen, "sboot repo"))
+		commitAndPush("nothing is committed here yet")
 		return
 	}
 	if gitDirty(r.dir) {
@@ -634,24 +650,26 @@ func repoNudge(r repo, stage string, daily bool) {
 			// Only `sboot start`'s own commit: none of the learner's work is in it.
 			what = "nothing since the starter is committed yet"
 		}
-		fmt.Fprintf(os.Stderr, "%s, and there is no copy on GitHub — %s, then %s\n",
-			what, p(ansiGreen, commitLine(stage)), p(ansiGreen, "sboot repo"))
+		commitAndPush(what + ", and there is no copy on GitHub")
 		return
 	}
 	fmt.Fprintf(os.Stderr, "your work is committed here but has no home on GitHub yet — %s\n",
 		p(ansiGreen, "sboot repo"))
 }
 
-// commitLine is the one command that commits everything a learner has changed,
+// uncommittedNote goes above commitLines where the next thing on the screen is a
+// `[Y/n]` whose Enter pushes without them, so it says to stop there first.
+const uncommittedNote = "note: you have changes that are not committed, and a push sends commits only. To include them, stop here, run these, then `sboot repo` again:"
+
+// commitLines are the commands that commit everything a learner has changed,
 // with a message naming the lab when we know it. `git add -A` is right here: the
 // workspace's .gitignore (repo.go) keeps build output and our data out of it.
-// Joined with `;`, never `&&`: Windows PowerShell 5.1 has no `&&` (G357).
-func commitLine(stage string) string {
+func commitLines(stage string) []string {
 	msg := "my work so far"
 	if n := labNumber(stage); n != "" {
 		msg = "lab " + n
 	}
-	return fmt.Sprintf("git add -A; git commit -m %q", msg)
+	return []string{"git add -A", fmt.Sprintf("git commit -m %q", msg)}
 }
 
 // gitDirty reports whether the repo AT `dir` has changes a commit would take —

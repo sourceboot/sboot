@@ -36,11 +36,12 @@
 // neither is a verdict, and since 2026-08-23 neither is written to the practice
 // record at all (ledger L2a/L2b — a build failure was reported to the learner as
 // "practice run recorded (0/0)" and stored as one), but they are different things to
-// say, and on the submit path `--force` may proceed past the second, never the first.
+// say. On the submit path `--force` proceeds past neither: with no run there is nothing to send (G6980).
 package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,11 +74,24 @@ var tasksMode bool
 
 // taskListing is what the engine wrote to --tasks-out: per-check states (pass /
 // fail / absent) and the current task, read by the ladder counter and the hint
-// target. Nil when the run printed the flat list.
+// target. Nil when the lab's bundle has no task list (or the engine is older than
+// the flag); a run that printed the FLAT list (`--checks`, `sboot submit`) still has
+// one, with flat set.
 type taskListing struct {
 	Current int               `json:"current"`
 	States  map[string]string `json:"states"`
 	Tasks   []taskRow         `json:"tasks"`
+	// Lab is the whole-lab rows (`task = "lab"`, and a row whose task has no
+	// ticking slot), the ones the list prints "waits for every task" while tasks
+	// remain: never a row to offer as "failed in your last run" (D-12, G2851).
+	Lab []string `json:"lab"`
+	// flat: the terminal printed the flat list, not the task list (runGrader's
+	// withTasks was false), so no task was shown. The listing still corrects the
+	// ladder, but a bare `sboot hint` after a run that counted nothing must not call
+	// the rows it offers "this task's checks" for a task the learner was never
+	// shown (state.go setCountedNothing; fix round 1 of #333, G4687). Never read
+	// from the engine's file: the CLI sets it.
+	flat bool
 }
 
 // taskRow is one task of the listing: its own rows, or (`with` set) the partner
@@ -110,7 +124,7 @@ type taskRow struct {
 // staging spelling into the learner's (retree.go, F00-1), and nothing else
 // reads it.
 func runGrader(runDir, course, labID, tierSpec, captureOut, tree string) graderRun {
-	return runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, "")
+	return runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, "", nil)
 }
 
 // runGraderNonce is runGrader for `sboot submit`, which holds the run's NONCE —
@@ -121,7 +135,9 @@ func runGrader(runDir, course, labID, tierSpec, captureOut, tree string) graderR
 // is ever handed an argument it would refuse. With no nonce in hand (an older
 // platform, a preflight that did not answer) the engine draws its own, and the
 // platform refuses that upload by name — a run it did not issue the nonce for.
-func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce string) graderRun {
+// `copied` is repo.copied: her source files as a staged copy got them, empty when `os` is a link.
+func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce string, copied map[string][sha256.Size]byte) graderRun {
+	makeTempFolder()
 	run := graderRun{}
 
 	// ── The engine ─────────────────────────────────────────────────────────────
@@ -145,7 +161,7 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 	// it: a real refusal (unknown lab, unreadable rubric) fails identically both
 	// times and its message reaches the learner once, from the retry, while an
 	// old engine's "unknown argument" complaint is swallowed with the first run.
-	labDir, labGrader, err := resolveLab(engine, runDir, course, labID)
+	labDir, labGrader, err := resolveLab(engine, runDir, course, labID, tree)
 	if err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
@@ -160,6 +176,21 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 		// run in this stage was a refusal, so `sboot hint` answers THIS run
 		// instead of repeating the reason of the one before it (G238).
 		run.engineRefused = true
+		// A Cargo.toml cargo itself rejects is refused HERE (B73: resolve asks cargo
+		// which crates the course build compiles), in cargo's own words. That is
+		// the learner's build, so it is recorded as one (G4098, sboot-v0.25.0): the
+		// run stays a refusal (exit 2, no verdict), and `sboot hint` answers it with
+		// the build ladder over cargo's lines. The ENGINE says which refusal it is,
+		// on resolve's stdout (`refused=cargo-manifest`, decision B162); no sentence
+		// of the engine's is read. An engine without the record (one cached before
+		// it) leaves the run `engine`, as 0.24.0 records it.
+		var rr *resolveRefusal
+		if errors.As(err, &rr) && rr.refused() == refusedCargoManifest {
+			run.cargoRejected = true
+			run.buildOut = stripANSI(retreeText(quotedLines(rr.stderr), runDir, tree))
+		} else if rr != nil {
+			run.refusedManifests = manifestLines(retreeText(rr.stderr, runDir, tree), treeOr(tree))
+		}
 		return run
 	}
 	if labDir == "" {
@@ -178,6 +209,13 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 	if emu := missingEmulator(runDir, labDir); emu != "" {
 		run.launchFailed = true
 		run.launchErr = &exec.Error{Name: emu, Err: exec.ErrNotFound}
+		return run
+	}
+	// And a place for its files and its socket (G7174, G7992): without one QEMU ends before
+	// the kernel, and the engine can score that as a kernel that never ran. The same stop.
+	if err := tempFolderStop(runDir, labDir); err != nil {
+		run.launchFailed = true
+		run.launchErr = err
 		return run
 	}
 
@@ -225,6 +263,8 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 	// (Under --json, stdout belongs to the verdict object, so the build's stdout
 	// joins the messaging on stderr.)
 	buildLog := newHeadTailCapture()
+	buildLog.notCargo = !isCargo(build[0])
+	download := &markerWatch{} // stderr only (buildlog.go downloadFailedMarker)
 	bOut, bErr, flushBuild := retreeStreams(runDir, tree)
 	// BOTH streams are teed, not stderr alone. cargo puts its diagnostics on
 	// stderr, but this code path is course-agnostic — a `make`-based course
@@ -233,7 +273,7 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 	// could not test it on. One capture, so the record interleaves the way the
 	// terminal did.
 	cmd.Stdout = io.MultiWriter(bOut, buildLog)
-	cmd.Stderr = io.MultiWriter(bErr, buildLog)
+	cmd.Stderr = io.MultiWriter(bErr, buildLog, download)
 	cmd.Stdin = os.Stdin
 	if jsonMode {
 		cmd.Stdout = io.MultiWriter(bErr, buildLog)
@@ -244,8 +284,9 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 	// we say so on its behalf. Only for cargo, only when the learner set nothing
 	// themselves, and never in a way that reaches the record: stripANSI runs before
 	// anything is stored.
+	cmd.Env = buildEnv()
 	if colorEnabled(os.Stderr) && isCargo(build[0]) && os.Getenv("CARGO_TERM_COLOR") == "" {
-		cmd.Env = append(os.Environ(), "CARGO_TERM_COLOR=always")
+		cmd.Env = append(cmd.Env, "CARGO_TERM_COLOR=always")
 	}
 	// R2-4 (round-2 dogfood 2026-08-25): OUR OWN banner opens the build, so the
 	// stream's first line is never cargo's. The paragraph above stands — the
@@ -258,19 +299,30 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 	// beyond this line's addition).
 	fmt.Fprintf(os.Stderr, "── build: `%s` — your toolchain's own output follows\n",
 		retreeText(strings.Join(build, " "), runDir, tree))
+	if captureOut != "" {
+		// Through a link, now: after resolve, which puts the course's own files back in her folder. Of a
+		// copy, as it was made: resolve writes nothing in one, and its disk need not keep her names apart
+		// (extra.rs and Extra.rs, G8021), so what stands there now is not compared with her folder.
+		if run.sources = copied; len(copied) == 0 {
+			run.sources = sourceSums(filepath.Join(runDir, stagedTree))
+		}
+	}
 	err = cmd.Run()
 	flushBuild()
 	// What the build said, bounded and colour-stripped, on EVERY path: a build that
 	// failed is why it exists, and one that succeeded overwrites the note from the
 	// last one that did not.
 	run.buildOut = stripANSI(buildLog.text())
+	if buildLog.notCargo && err != nil {
+		script, _ := os.ReadFile(filepath.Join(runDir, stagedTree, "tools", "toolchain.sh"))
+		run.buildOut = noteFailedClang(hostOS, run.buildOut, string(script))
+	}
 	if err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
 			// The build command could not be STARTED (no cargo on PATH). Different
-			// from a build that ran and failed, and the difference matters on the
-			// submit path: `--force` may proceed past the second, never silently past
-			// the first. Reported by the caller, not here.
+			// from a build that ran and failed: another thing to say, and another exit
+			// code from submit without --force. Reported by the caller, not here.
 			run.launchFailed = true
 			run.launchErr = err
 			return run
@@ -286,7 +338,27 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 		// learner who has written no code, and the right answer was one command
 		// away in `sboot hint`. The classifier already fired there; it fires here
 		// too, inline, so the most fragile moment of lab 00 costs one command fewer.
-		if missingLinker(hostOS, run.buildOut) {
+		//
+		// And unless the course's build tool said, by its marker line, that a download
+		// failed (sprint 23 #348). Asked first: it is the tool's own statement, where
+		// the linker is recognised from text.
+		if run.downloadFailed = download.found(); run.downloadFailed {
+			fmt.Fprintln(os.Stderr, "\n"+downloadStopped())
+		} else if tools := missingCTools(hostOS, run.buildOut); buildLog.notCargo && len(tools) > 0 {
+			run.missingTools = tools
+			fmt.Fprintf(os.Stderr, "\nBUILD FAILED — not your code: the build did not find %s on this machine, so nothing was scored.\n", strings.Join(tools, " or "))
+			for _, l := range cInstallHint(tools) {
+				fmt.Fprintln(os.Stderr, "  "+l)
+			}
+			fmt.Fprintf(os.Stderr, "  then `sboot test %s` again.\n", labID)
+		} else if clang := failedClang(run.buildOut); buildLog.notCargo && clang != "" {
+			run.clangFailed = true
+			fmt.Fprintf(os.Stderr, "\n"+clangFailedRun+"\n", clang)
+			for _, l := range clangFailedLines(clang) {
+				fmt.Fprintln(os.Stderr, "  "+l)
+			}
+			fmt.Fprintf(os.Stderr, "  Then run `sboot test %s` again.\n", labID)
+		} else if missingLinker(hostOS, run.buildOut) {
 			fmt.Fprintln(os.Stderr, "\nBUILD FAILED — not your code: this machine has no linker, so nothing was scored.")
 			for _, l := range linkerHint(hostOS) {
 				fmt.Fprintln(os.Stderr, "  "+l)
@@ -462,21 +534,27 @@ func runGraderNonce(runDir, course, labID, tierSpec, captureOut, tree, nonce str
 		if b, readErr := os.ReadFile(tasksOut); readErr == nil {
 			var tl taskListing
 			if json.Unmarshal(b, &tl) == nil {
+				tl.flat = !withTasks
 				run.tasks = &tl
-				// A row the listing read as `absent` — its test does not exist yet —
-				// is marked on the check itself: the practice report leaves it out,
-				// so the page shows it as not run rather than as failed, which is
-				// what the terminal just said about it.
-				for i := range run.checks {
-					if tl.States[run.checks[i].id] == "absent" {
-						run.checks[i].absent = true
-					}
-				}
+				markAbsent(run.checks, &tl)
 			}
 		}
 		_ = os.Remove(tasksOut)
 	}
 	return run
+}
+
+// markAbsent marks each row the listing read as `absent` — its test does not
+// exist yet — on the check itself: the practice report leaves it out, so the page
+// shows it as not run rather than as failed, which is what the terminal just said
+// about it. One function, so a test that records a real engine run (the kir
+// recordings, harness/hint_rungs_test.go) marks it the way `sboot test` does.
+func markAbsent(checks []localCheck, tl *taskListing) {
+	for i := range checks {
+		if tl.States[checks[i].id] == "absent" {
+			checks[i].absent = true
+		}
+	}
 }
 
 // headBuffer keeps the FIRST headBufferCap bytes written to it and drops the rest:
@@ -550,7 +628,15 @@ type labGraderManifest struct {
 // the learner reads the real message exactly once and never the old engine's
 // "unknown argument" complaint. A launch failure (the binary cannot start) is
 // not retried: the second run cannot start either.
-func resolveLab(engine, runDir, course, labID string) (labDir string, lg labGraderManifest, err error) {
+//
+// On a refusal the retry's stdout is kept too (resolveRefusal.stdout): its only line
+// may be `refused=<kind>` (B162, from engines after sboot-v0.24.0; today only
+// `refused=cargo-manifest`), which runGrader reads by resolveRefusal.refused.
+//
+// What it prints is the engine's, through retreeStreams as a grade's streams are
+// (G4159): a tree refusal names the learner's own folder (`game/…`), not the
+// staged `os/…`, and an os course's bytes are untouched.
+func resolveLab(engine, runDir, course, labID, tree string) (labDir string, lg labGraderManifest, err error) {
 	base := []string{"resolve", "--root", runDir, "--lab", labID, "--course", course}
 
 	var out, errBuf bytes.Buffer
@@ -562,16 +648,24 @@ func resolveLab(engine, runDir, course, labID string) (labDir string, lg labGrad
 			return "", lg, runErr
 		}
 		out.Reset()
+		_, stderr, flush := retreeStreams(runDir, tree)
+		said := &headBuffer{}
 		retry := exec.Command(engine, base...)
-		retry.Stdout, retry.Stderr = &out, os.Stderr
-		if runErr := retry.Run(); runErr != nil {
+		retry.Stdout, retry.Stderr = &out, io.MultiWriter(stderr, said)
+		runErr := retry.Run()
+		flush()
+		if runErr != nil {
+			var ee *exec.ExitError
+			if errors.As(runErr, &ee) {
+				return "", lg, &resolveRefusal{exit: ee, stdout: out.String(), stderr: said.String()}
+			}
 			return "", lg, runErr
 		}
 		return strings.TrimSpace(out.String()), lg, nil
 	}
 	// Success: forward anything resolve said on stderr (today: nothing).
 	if errBuf.Len() > 0 {
-		fmt.Fprint(os.Stderr, errBuf.String())
+		fmt.Fprint(os.Stderr, retreeText(errBuf.String(), runDir, tree))
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
@@ -593,6 +687,123 @@ func resolveLab(engine, runDir, course, labID string) (labDir string, lg labGrad
 		// output (the same rule as parseVerdict).
 	}
 	return labDir, lg, nil
+}
+
+// resolveRefusal is the engine's refusal at resolve: its exit (errors.As still finds
+// the *exec.ExitError), what it wrote on stdout (its record, refused), and what it said
+// on stderr, as the engine wrote it (its first headBufferCap bytes).
+type resolveRefusal struct {
+	exit   *exec.ExitError
+	stdout string
+	stderr string
+}
+
+func (e *resolveRefusal) Error() string { return e.exit.Error() }
+func (e *resolveRefusal) Unwrap() error { return e.exit }
+
+// refusedCargoManifest is the value of resolve's `refused=` record that says cargo
+// itself rejected the project's manifests when the engine asked it which crates the
+// course build compiles: the learner's build (G4098; grader/cmd/sboot-judge
+// refusedCargoManifest). PERMANENT from sboot-v0.25.0 (the CLI release policy §6).
+const refusedCargoManifest = "cargo-manifest"
+
+// refused is the value of the refusal's `refused=` record on resolve's stdout, the
+// same key=value style as `build=` and `artifact=` (resolveLab), "" when there is
+// none: an engine from before the record, or a refusal it has no word for. The
+// first record counts. The value list is append-only, and a value this binary does
+// not know is ignored by its reader (runGrader keeps the run `engine`).
+func (e *resolveRefusal) refused() string {
+	for _, l := range strings.Split(e.stdout, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(l), "refused="); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// quotedLines is what a refusal quotes, dedented: the first run of lines the engine
+// indents by two spaces (grader/cargograph.go RenderGraphFailure quotes cargo's own
+// lines that way), for the build ladder to read as build output. Best effort, and
+// no sentence is matched: a refusal with no such lines is kept whole, and the run is
+// recorded as `build` all the same (the record decided that, not this shape).
+func quotedLines(stderr string) string {
+	var quoted []string
+	for _, l := range strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(l, "  ") {
+			quoted = append(quoted, strings.TrimPrefix(l, "  "))
+		} else if len(quoted) > 0 {
+			break
+		}
+	}
+	if len(quoted) == 0 {
+		return stderr
+	}
+	return strings.Join(quoted, "\n") + "\n"
+}
+
+// manifestLinesMax and manifestLineMax bound what is kept of a refusal.
+const manifestLinesMax, manifestLineMax = 3, 300
+
+// manifestLines is the lines of a refusal that name a Cargo.toml in a folder of the
+// learner's folder: `runtime/play/Cargo.toml`. Never the root one, `runtime/Cargo.toml`: it is
+// the course's, not a file she added, and it is what is named after she moved her project out
+// and left its name in `members`. The path is all that is looked for, never the engine's words,
+// which a later engine may change; it ends before a backtick, where an entry is quoted.
+func manifestLines(stderr, tree string) string {
+	names := regexp.MustCompile(regexp.QuoteMeta(tree) + "[/\\\\][^\n`]*[/\\\\]Cargo\\.toml")
+	var kept []string
+	for _, l := range strings.Split(stripANSI(stderr), "\n") {
+		if l = oneLine(l, manifestLineMax); names.MatchString(l) && len(kept) < manifestLinesMax {
+			kept = append(kept, l)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// courseOwnedRun reports whether the lab has a `[[run]]` with `course_owned = true`: the
+// labs whose project the engine reads whole, every Cargo.toml in it (grader HasCourseOwnedRun).
+// Read from the published lab.toml in the cache, as the course chain writes it; a file that
+// cannot be read is no such lab. The top-level `course_owned = [...]` list is something else.
+func courseOwnedRun(run, stage string) bool {
+	b, err := os.ReadFile(filepath.Join(run, "labs", stage, "lab.toml"))
+	if err != nil {
+		return false
+	}
+	inRun := false
+	for _, l := range strings.Split(string(b), "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "[") {
+			inRun = strings.HasPrefix(l, "[[run]]")
+		} else if k, v, ok := strings.Cut(l, "="); ok && inRun && strings.TrimSpace(k) == "course_owned" {
+			v, _, _ = strings.Cut(v, "#")
+			if strings.TrimSpace(v) == "true" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// trailLab reports whether the lab says `trail = true`: `sboot test`, too, boots what the engine builds
+// from the upload's list of her files, and that list holds no link (grader/sealedbuild.go Lab.Seals).
+// Read as courseOwnedRun reads its key, from the lines before the first table; a file that cannot be
+// read is no such lab.
+func trailLab(run, stage string) bool {
+	b, err := os.ReadFile(filepath.Join(run, "labs", stage, "lab.toml"))
+	if err != nil {
+		return false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "[") {
+			return false
+		}
+		if k, v, ok := strings.Cut(l, "="); ok && strings.TrimSpace(k) == "trail" {
+			v, _, _ = strings.Cut(v, "#")
+			return strings.TrimSpace(v) == "true"
+		}
+	}
+	return false
 }
 
 // emulatorBinary is the program the engine boots a lab's image in
@@ -638,20 +849,22 @@ var runTableRe = regexp.MustCompile(`(?m)^[ \t]*(?:\[\[[ \t]*(?:run|"run"|'run')
 // the real engine. A lab.toml it cannot read is left to the engine, which grades
 // exactly as it did before.
 func missingEmulator(runDir, labDir string) string {
-	if !filepath.IsAbs(labDir) {
-		labDir = filepath.Join(runDir, labDir)
-	}
-	b, err := os.ReadFile(filepath.Join(labDir, "lab.toml"))
-	if err != nil {
-		return ""
-	}
-	if !runtimeKindRe.Match(b) || runTableRe.Match(b) {
+	if !readsTheBoot(runDir, labDir) {
 		return ""
 	}
 	if _, err := exec.LookPath(emulatorBinary); err != nil {
 		return emulatorBinary
 	}
 	return ""
+}
+
+// readsTheBoot is that question alone: a runtime row, and no `[[run]]` table.
+func readsTheBoot(runDir, labDir string) bool {
+	if !filepath.IsAbs(labDir) {
+		labDir = filepath.Join(runDir, labDir)
+	}
+	b, err := os.ReadFile(filepath.Join(labDir, "lab.toml"))
+	return err == nil && runtimeKindRe.Match(b) && !runTableRe.Match(b)
 }
 
 // isCargo reports whether a build command is cargo — the one place this file

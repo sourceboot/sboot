@@ -7,19 +7,22 @@
 // not change is the shape the spec always gave this rung:
 //
 //	gated      the server decides whether this lab may be revealed at all, and
-//	           in what order — SKELETON first, the full REFERENCE only on a
-//	           later run. The CLI never picks the step; it reads `step_taken`
-//	           and narrates what comes next.
-//	penalised  a reveal marks the lab solution-assisted on the learner's own
-//	           progress record. D5-compatible: it annotates their record, it
-//	           never touches a `verified` claim and it never blocks completing.
-//	honest     the confirm says exactly those two things BEFORE anything is
-//	           fetched, because a learner who is one keystroke from the answer
-//	           deserves to know the price in the same breath as the offer.
+//	           what opens: the SKELETON before a pass, the full REFERENCE only
+//	           after `sboot submit` passes the lab, a weekly number of labs
+//	           (P106, 2026-12-21). The CLI never picks the step; it reads
+//	           `step_taken` and the `reference` block.
+//	penalised  the skeleton before a pass marks the lab solution-assisted on the
+//	           learner's own progress record. D5-compatible: it annotates their
+//	           record, it never touches a `verified` claim and it never blocks
+//	           completing. A reference after a pass marks nothing; its first open
+//	           uses one of the week's new references.
+//	honest     the confirm says what this open costs BEFORE anything is fetched,
+//	           because a learner who is one keystroke from the answer deserves
+//	           to know the price in the same breath as the offer.
 //
 // ONLINE BY NATURE, and the copy says so. There is no cached solution and there
 // must not be one — shipping every lab's reference into the spec bundle would
-// hand it to everyone who ever ran `sboot fetch`. So when the network is gone
+// hand it to everyone who ever ran `sboot test`. So when the network is gone
 // this verb refuses, and its refusal must never read like a broken install:
 // `sboot test` and `sboot hint` are still working perfectly, offline, right now.
 //
@@ -53,8 +56,23 @@ type revealState struct {
 	Reason    string   `json:"reason"`
 	StepTaken string   `json:"step_taken"`
 	Modules   []string `json:"modules"`
-	Err       string   `json:"error"`
+	// How the full reference stands for this learner; nil from a platform older
+	// than P106, or on a lab with no reveal.
+	Reference *referenceState `json:"reference"`
+	Err       string          `json:"error"`
 }
+
+// referenceState is the GET answer's `reference` block (platform/ai/reveal.ts
+// revealStatus): what this verb reads of it.
+type referenceState struct {
+	State  string `json:"state"`  // refBeforePass, or a passed lab's (open, spent)
+	Left   int    `json:"left"`   // new references left in the rolling week
+	Opened bool   `json:"opened"` // this lab's is already open: a reread uses nothing
+	Reason string `json:"reason"` // the server's sentence when it is not open
+}
+
+// refBeforePass is the `reference.state` of a lab `sboot submit` has not passed.
+const refBeforePass = "before-pass"
 
 // revealFile is one file of the served step.
 type revealFile struct {
@@ -86,6 +104,18 @@ func runReveal(r repo, stage string, yes bool) int {
 	if err != nil {
 		return reportRevealError(err)
 	}
+	if ref := state.Reference; !state.Available && ref != nil && ref.State == refBeforePass {
+		// Refused before a pass means the skeleton is already open: it is the one thing
+		// this lab has to show yet. "No reveal" would be untrue, and the written hints
+		// are behind this learner (G5040, the PM's words). The reason is printed as served.
+		fmt.Fprintf(os.Stderr, "sboot: you've already opened the skeleton for %s; it stays on the lab page: %s\n",
+			stage, stageStuckURL(r.course, stage))
+		if reason := strings.TrimSpace(firstNonEmpty(ref.Reason, state.Reason)); reason != "" {
+			fmt.Fprintf(os.Stderr, "sboot: %s\n", reason)
+		}
+		fmt.Fprintf(os.Stderr, "sboot: next: `sboot explain %s`\n", stage)
+		return 1
+	}
 	if !state.Available {
 		// The server's own words for why, because it is the only side that knows
 		// (a lab with no authored solution, an unmet gate, a spent allowance).
@@ -103,12 +133,12 @@ func runReveal(r repo, stage string, yes bool) int {
 
 	if !yes {
 		if !interactiveTTY() {
-			fmt.Fprintln(os.Stderr, "sboot: reveal changes your record, so it asks first — and nothing here is a terminal.")
+			fmt.Fprintln(os.Stderr, "sboot: reveal asks first, and nothing here is a terminal.")
 			fmt.Fprintf(os.Stderr, "sboot: re-run as `sboot reveal %s --yes` if you meant it.\n", stage)
 			return 2
 		}
 		if !confirm(os.Stderr, fmt.Sprintf("show the %s for %s? [Y/n] ", step, stage)) {
-			fmt.Fprintln(os.Stderr, "nothing was revealed — your record is untouched.")
+			fmt.Fprintln(os.Stderr, "nothing was revealed, marked or used.")
 			return 0
 		}
 	}
@@ -144,7 +174,8 @@ func runReveal(r repo, stage string, yes bool) int {
 		fmt.Printf("\n→ %s is now marked %s on your record. It never blocks completing the lab.\n", stage, m)
 	}
 	if served == stepSkeleton {
-		fmt.Printf("still stuck after this? `sboot reveal %s` again shows the full reference.\n", stage)
+		fmt.Printf("still stuck after this? `sboot hint %s`, then `sboot explain %s`. "+
+			"The full reference stays closed until `sboot submit` passes this lab.\n", stage, stage)
 	}
 	return 0
 }
@@ -165,19 +196,20 @@ func nextRevealStep(taken string) string {
 	}
 }
 
-// revealOffer is the honest confirm tile: what will be shown, what it costs, and
-// what comes after. Printed BEFORE the prompt and also on `--yes`, so a
-// non-interactive run still records the price in its own output.
+// revealOffer is the honest confirm tile: what will be shown and what it costs, from
+// the server's `reference` block (the PM's words, G4939). Printed BEFORE the prompt and
+// also on `--yes`, so a non-interactive run still records the price in its own output.
 func revealOffer(stage, step string, st revealState) string {
 	p := painter(os.Stderr)
+	again := step == stepReference && (st.StepTaken == stepReference || st.Reference != nil && st.Reference.Opened)
 	head := "reveal — " + stage + " · "
 	switch {
 	case step == stepSkeleton:
-		head += "step 1 of 2: the skeleton"
-	case st.StepTaken == stepReference:
+		head += "the skeleton"
+	case again:
 		head += "the reference, again"
 	default:
-		head += "step 2 of 2: the full reference"
+		head += "the full reference"
 	}
 	out := []string{p(ansiAmber, head), ""}
 
@@ -189,17 +221,28 @@ func revealOffer(stage, step string, st revealState) string {
 	if len(st.Modules) > 0 {
 		subject = strings.Join(st.Modules, ", ")
 	}
-	out = append(out,
-		"  · shows "+what+" for "+subject,
-		"  · marks this lab solution-assisted on your record — it never blocks completing it",
-		"  · prints it here and saves a copy beside your run; your own files are never written")
+	out = append(out, "  · shows "+what+" for "+subject)
 	switch {
 	case step == stepSkeleton:
-		out = append(out, "  · next `sboot reveal` shows the full reference")
-	case st.StepTaken == stepReference:
-		out = append(out, "  · you have already revealed this — re-reading costs nothing more")
+		out = append(out, "  · marks this lab solution-assisted on your record — it never blocks completing it")
+	case st.Reference == nil || !again && st.Reference.Left < 1:
+		// No number to give: a platform that sends none, or one that offers a first
+		// open and says none is left.
+		out = append(out, "  · the lab page shows what is left this week")
+	case again:
+		out = append(out, "  · already yours: rereading it uses nothing and marks nothing")
 	default:
-		out = append(out, "  · this is the last step; there is nothing deeper")
+		uses := "the last new reference"
+		if st.Reference.Left > 1 {
+			uses = fmt.Sprintf("one of the %d new references", st.Reference.Left)
+		}
+		out = append(out,
+			"  · uses "+uses+" left this week; it stays yours to reread",
+			"  · marks nothing on your record")
+	}
+	out = append(out, "  · prints it here and saves a copy beside your run; your own files are never written")
+	if step == stepSkeleton {
+		out = append(out, "  · the full reference stays closed until `sboot submit` passes this lab")
 	}
 	return strings.Join(out, "\n")
 }
@@ -229,23 +272,16 @@ func revealFilesContain(files []revealFile, needle string) bool {
 	return false
 }
 
-// saveReveal writes the served files under the run directory — the same scratch
-// root `sboot where` prints — in `reveal/<stage>/<step>/`. Deliberately NOT the
-// learner's tree: their code is the thing being graded, and the one thing this
-// verb must never do is quietly become the author of it.
+// saveReveal writes the served files to `<stage>/<step>/` in revealWorkDir, beside the
+// scratch root `sboot where` prints. Deliberately NOT the learner's tree: their code is
+// the thing being graded, and the one thing this verb must never do is quietly become
+// the author of it.
 func saveReveal(r repo, stage, step string, files []revealFile) (string, error) {
-	run, err := workDir(r.course, r.dir)
+	dir, err := revealDir(r, stage, step)
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(run, "reveal", stage, step)
-	// Absolute, because the path is PRINTED and a learner has to be able to open
-	// it from wherever they are — a relative SBOOT_CACHE_DIR (the test rigs use
-	// one) would otherwise print a path that only resolves from one directory.
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := ownDir(dir); err != nil {
 		return "", err
 	}
 	for _, f := range files {
@@ -253,19 +289,67 @@ func saveReveal(r repo, stage, step string, files []revealFile) (string, error) 
 		if !ok {
 			// A path we cannot place safely is skipped, not sanitised into some
 			// other file: the text was already printed, which is the part that
-			// matters, and writing outside the run dir is never worth guessing at.
+			// matters, and writing outside our own folder is never worth guessing at.
 			debugf("reveal: skipping unsafe path %q", f.Path)
 			continue
 		}
 		dest := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		if err := ownDir(filepath.Dir(dest)); err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(dest, []byte(f.Text), 0o644); err != nil {
+		if err := putFile(dest, []byte(f.Text), 0o644); err != nil {
 			return "", err
 		}
 	}
 	return dir, nil
+}
+
+// revealWorkDir holds what reveal saved for one repo, beside the test's staging root and
+// not in it: that root is pruned at every staging, and what is left there is copied into
+// the sealed grading build (cache.go pruneStagingRoot; G5066, G5079).
+func revealWorkDir(course, repoDir string) (string, error) {
+	d, err := workDir(course, repoDir)
+	if err != nil {
+		return "", err
+	}
+	return d + "-reveal", nil
+}
+
+// revealDir is where saveReveal puts one step of a lab's reveal.
+func revealDir(r repo, stage, step string) (string, error) {
+	root, err := revealWorkDir(r.course, r.dir)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(root, stage, step)
+	// Absolute, because the path is PRINTED and a learner has to be able to open
+	// it from wherever they are — a relative SBOOT_CACHE_DIR (the test rigs use
+	// one) would otherwise print a path that only resolves from one directory.
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return dir, nil
+}
+
+// savedSkeleton is the folder this machine's copy of a lab's skeleton is in, "" when it
+// holds no file. A skeleton opened on the lab page or on another machine is not known here.
+func savedSkeleton(r repo, stage string) string {
+	dir, err := revealDir(r, stage, stepSkeleton)
+	if err != nil {
+		return ""
+	}
+	found := false
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if !found {
+		return ""
+	}
+	return dir
 }
 
 // safeRelPath keeps a server-supplied path inside the directory we chose for it.
@@ -355,8 +439,7 @@ func reportRevealError(err error) int {
 	switch ae.status {
 	case http.StatusUnauthorized:
 		fmt.Fprintf(os.Stderr, "sboot: the platform did not accept your token (401: %s).\n", ae.msg)
-		fmt.Fprintln(os.Stderr, "sboot: connect this machine with `sboot login`, or paste a fresh token from")
-		fmt.Fprintf(os.Stderr, "sboot:   %s/account   into SBOOT_TOKEN.\n", siteURL())
+		sayTokenWay("connect this machine")
 		fmt.Fprintln(os.Stderr, "sboot: nothing was revealed and your record is untouched.")
 	default:
 		fmt.Fprintf(os.Stderr, "sboot: the platform refused the reveal (%d: %s).\n", ae.status, ae.msg)
@@ -372,6 +455,6 @@ func reportRevealError(err error) int {
 func reportRevealOffline(detail string) {
 	fmt.Fprintln(os.Stderr, "sboot: `sboot reveal` needs the network — the solution is fetched when you ask for it,")
 	fmt.Fprintln(os.Stderr, "sboot: never shipped with the tests, so there is nothing cached to show.")
-	fmt.Fprintln(os.Stderr, "sboot: nothing is wrong with your setup: `sboot test` and `sboot hint` keep working offline.")
+	fmt.Fprintln(os.Stderr, "sboot: nothing is wrong with your setup: `sboot test` and `sboot hint` still run for the lab you are on.")
 	debugf("reveal: %s", detail)
 }

@@ -158,19 +158,23 @@ func offerFirstPush(out *os.File, dir, url, shown string, yes bool) (code int, h
 		fmt.Fprintf(out, "remote set → %s — but GitHub has no repo there, and sboot cannot read which account gh is signed in as, so it creates nothing.\n", shown)
 		fmt.Fprintf(out, "if that is not your account, point it at yours:  git remote set-url origin https://github.com/%s/%s.git\n", githubNamePlaceholder, name)
 		fmt.Fprintf(out, "%s is your GitHub user name: put yours in before you run that line.\n", githubNamePlaceholder)
-		fmt.Fprintf(out, "then:  gh repo create %s --private && gh auth setup-git && git push -u origin %s\n", name, currentBranch(dir))
+		fmt.Fprintln(out, "then, either way, create the repo and push:")
+		printCommands(out, "  ", "gh repo create "+name+" --private", "gh auth setup-git", "git push -u origin "+currentBranch(dir))
 		return 0, true
 	}
 
 	branch := currentBranch(dir)
 	fmt.Fprintf(out, "remote set → %s — but nothing has been pushed there yet. gh is signed in as %s, so it can finish this:\n", shown, atUser(user))
 	if state == remoteMissing {
-		fmt.Fprintf(out, "  gh repo create %s --private     # the repo your remote names does not exist on GitHub yet\n", slug)
+		fmt.Fprintln(out, "  (the repo your remote names does not exist on GitHub yet)")
+		fmt.Fprintf(out, "  gh repo create %s --private\n", slug)
 	}
-	fmt.Fprintln(out, "  gh auth setup-git                # plain `git push` uses gh's login from now on")
+	fmt.Fprintln(out, "  (plain `git push` uses gh's login from now on)")
+	fmt.Fprintln(out, "  gh auth setup-git")
 	fmt.Fprintf(out, "  git push -u origin %s\n", branch)
 	if gitDirty(dir) {
-		fmt.Fprintf(out, "note: you have changes that are not committed, and a push sends commits only — to include them, first:  %s\n", commitLine(""))
+		fmt.Fprintln(out, uncommittedNote)
+		printCommands(out, "  ", commitLines("")...)
 	}
 	what := "push to github.com/" + slug
 	if state == remoteMissing {

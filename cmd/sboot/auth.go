@@ -32,7 +32,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,6 +96,168 @@ func saveCredentials(c *credentials) error {
 	return os.Rename(tmp, p)
 }
 
+// ── a sign-in that ended (P178 (5); G5343, G5344) ────────────────────────────────────
+//
+// When the platform says that a sign-in that worked on this computer has ended, or after `sboot
+// logout`, the course files sboot downloaded go (cache.go clearSignedOut) and her projects stay.
+//
+// NO KEY, NO DELETION (B219; permanent once released). Only the platform's own 401 (its version
+// header, a JSON `error`) that carries `"sign_in_ended": true` says so: this sign-in was real and has
+// been ended, and will not work again. Any other 401 means only "not now": the door may be shut, or an
+// older build may be answering, so she is told to sign in and the labs that are here go on running.
+//
+// It is the platform's own only from the address sboot asked: a redirect may drop the token (strayed).
+//
+// And the token it was said of is THE ONE THE PLATFORM ACCEPTED LAST ON THIS COMPUTER, at this address:
+// `signed-in`, beside the login file, holds its mark. It may be the stored login or an SBOOT_TOKEN: some
+// machines have only the second. A window with an older token of either kind, or a mistyped one, says
+// nothing of the computer: another window is signed in. Two cases the mark alone does not settle:
+//   - no mark: a stored login 0.24.0 left. Only the platform's approval writes it, with its site, so it counts.
+//   - an SBOOT_TOKEN ended, and another login is stored: no command asks about that one while the
+//     variable is set, so sboot asks once, with it (askStored, G5451). Ended too: the files go, for the
+//     token the mark names. Good: the mark alone changes, SBOOT_TOKEN stays in use. No word: the next asks again.
+
+// signInFile holds the mark of the last token the platform accepted on this computer, or signedOut.
+const signInFile = "signed-in"
+
+// endedFirst, before a mark: that token has ended, and there was no word yet on the stored login beside it.
+const endedFirst = "ended "
+
+// endedMark is the mark of the token it said that of.
+var endedMark string
+
+// signedOut: `sboot logout` ran, and the course files have still to go.
+const signedOut = "out"
+
+// signInEnded: the platform told this process that a sign-in of this computer has ended. No bare 401 sets it.
+var signInEnded bool
+
+// writesNoState is `sboot run` (run.go).
+var writesNoState bool
+
+func readSignIn() string {
+	dir, err := stateDir()
+	if err != nil {
+		return ""
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, signInFile))
+	return strings.TrimSpace(string(b))
+}
+
+func writeSignIn(mark string) {
+	dir, err := stateDir()
+	if err != nil || writesNoState || readSignIn() == mark {
+		return
+	}
+	p := filepath.Join(dir, signInFile)
+	err = os.MkdirAll(dir, 0o700)
+	if err == nil {
+		err = os.WriteFile(p+".tmp", []byte(mark+"\n"), 0o600)
+	}
+	if err == nil {
+		err = os.Rename(p+".tmp", p)
+	}
+	if err != nil {
+		debugf("could not note the sign-in: %v", err)
+	}
+}
+
+// tokenMark stands for a token on one platform; the token cannot be had from it.
+func tokenMark(token string) string { return sha256hex([]byte(apiURL() + "\n" + token)) }
+
+// noteSignIn: the platform answered this token as an account's.
+func noteSignIn() {
+	if token, source := resolveToken(); source != "dev" && !strayed {
+		writeSignIn(tokenMark(token))
+	}
+}
+
+// refusedSignIn reports whether a 401 says that a sign-in of this computer ended. It leaves the body readable.
+func refusedSignIn(req *http.Request, resp *http.Response) bool {
+	if !saysEnded(req, resp) {
+		return false
+	}
+	token, source := resolveToken()
+	if req.Header.Get("Authorization") != "Bearer "+token || source == "dev" {
+		return false
+	}
+	endedMark = tokenMark(token)
+	last, c := readSignIn(), loadCredentials()
+	if source == "login" {
+		unmarked := last == "" || last == signedOut || strings.HasPrefix(last, endedFirst)
+		return last == endedMark || unmarked && c != nil && c.Site != ""
+	}
+	if last != endedMark && last != endedFirst+endedMark {
+		return false
+	}
+	if c == nil || c.Token == token || c.Site != "" && strings.TrimRight(c.Site, "/") != apiURL() {
+		return true
+	}
+	ended, good := askStored(c.Token)
+	if ended || readSignIn() != last { // clearSignedOut looks again whether she signed in meanwhile
+		return ended
+	}
+	if good {
+		writeSignIn(tokenMark(c.Token))
+	} else {
+		writeSignIn(endedFirst + endedMark)
+	}
+	return false
+}
+
+// saysEnded: this is the platform's own 401, from the address asked, and it carries the key.
+func saysEnded(req *http.Request, resp *http.Response) bool {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+	var said map[string]any // a struct would take the key in any case of letters
+	if err != nil || strayed || resp.StatusCode != http.StatusUnauthorized ||
+		json.Unmarshal(body, &said) != nil || said["sign_in_ended"] != true {
+		return false
+	}
+	words, _ := said["error"].(string)
+	return words != "" && resp.Header.Get(hdrCLILatest) != "" && !strings.HasPrefix(req.URL.Path, "/api/v1/device")
+}
+
+// storedAsked: askStored has asked in this process.
+var storedAsked bool
+
+// askStored asks the platform, once in a process and within lockTimeout, about the stored login that
+// SBOOT_TOKEN hides: whether that sign-in ended, or is good. Neither when no clear answer came.
+func askStored(token string) (ended, good bool) {
+	if storedAsked {
+		return false, false
+	}
+	storedAsked = true
+	req, err := authedRequest("GET", apiURL()+"/api/v1/completions?limit=1", nil)
+	if err != nil {
+		return false, false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	defer func(was bool) { platformAnswered = was }(platformAnswered) // that was not said to this command's token
+	resp, err := send(&http.Client{Timeout: lockTimeout}, req)
+	if err != nil {
+		return false, false
+	}
+	defer resp.Body.Close()
+	if saysEnded(req, resp) {
+		return true, false
+	}
+	var r struct {
+		User string `json:"user"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&r)
+	return false, resp.StatusCode == http.StatusOK && r.User != "" && !strayed
+}
+
+// signedInSince: another window signed this computer in after the platform's word, and before the files go.
+func signedInSince() bool {
+	last := readSignIn()
+	return last != "" && last != signedOut && last != endedMark && !strings.HasPrefix(last, endedFirst)
+}
+
 // siteMismatchNoted keeps the warning to once per run (this binary has no
 // goroutines; a bool is the whole synchronisation story).
 var siteMismatchNoted bool
@@ -116,6 +280,62 @@ func resolveToken() (token, source string) {
 		}
 	}
 	return "sboot-dev-token", "dev"
+}
+
+// refusedVariable, asked beside a 401: the token the platform refused is SBOOT_TOKEN's. While that is
+// set `sboot login` pairs nothing, so freshTokenWay is the way on, not `sboot login` alone (G6993).
+func refusedVariable() bool {
+	_, source := resolveToken()
+	return source == "env"
+}
+
+// freshTokenWay is the product manager's sentence for it, as it stands after a prefix; "P" + freshTokenWay()[1:]
+// opens a line of its own.
+func freshTokenWay() string {
+	return fmt.Sprintf("paste a fresh token from %s/account into SBOOT_TOKEN, or %s and run `sboot login`.", siteURL(), tokenUnsetLine())
+}
+
+// sayTokenWay is the way on under a refused token; first is how the caller opens it for a stored login.
+func sayTokenWay(first string) {
+	if refusedVariable() {
+		fmt.Fprintf(os.Stderr, "sboot: %s\n", freshTokenWay())
+		return
+	}
+	fmt.Fprintf(os.Stderr, "sboot: %s with `sboot login`, or paste a fresh token from\n", first)
+	fmt.Fprintf(os.Stderr, "sboot:   %s/account   into SBOOT_TOKEN.\n", siteURL())
+}
+
+// nobodyToTell: no sign-in, and the platform is ours. The placeholder token is no account
+// there, so what is recorded to an account (a run's result, a hint shown) has nowhere to go and is not
+// sent. The address matters: a local platform may know the placeholder as an account (development and
+// our own tests), so it is asked.
+func nobodyToTell() bool {
+	_, source := resolveToken()
+	return source == "dev" && ourPlatform(apiURL())
+}
+
+// ourPlatform is the one place that decides whether an address is the default platform, by its host:
+// any capitals, `www.` or not, a path, the scheme's own port, and http for https, which only a mistake
+// asks for and which would carry a run unencrypted (G6920); one dot after the name, and that port left
+// empty or written with zeros (G6942). It decides nothing else: where a request
+// goes is apiURL's word, and which address a stored login is for is resolveToken's.
+func ourPlatform(api string) bool {
+	h := platformHost(api)
+	return h != "" && h == platformHost(defaultAPI)
+}
+
+// platformHost is the address's host name, and its port unless that is the scheme's own; "" with no host.
+func platformHost(api string) string {
+	u, err := url.Parse(api)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(u.Hostname()), "."), "www.")
+	port := strings.TrimLeft(u.Port(), "0")
+	if u.Port() == "" || port == map[string]string{"https": "443", "http": "80"}[u.Scheme] {
+		return host
+	}
+	return host + ":" + port
 }
 
 // ── login ───────────────────────────────────────────────────────────────────────
@@ -158,13 +378,13 @@ func runLogin() int {
 			// or a 5xx judged nothing, and telling that learner to throw a good
 			// token away is the skeptic's finding on this branch (2026-09-23).
 			if rejected {
-				fmt.Fprintf(out, "sboot: paste a fresh token from %s/account into SBOOT_TOKEN, or `%s` to pair through the browser instead.\n", siteURL(), tokenUnsetLine())
+				fmt.Fprintf(out, "sboot: paste a fresh token from %s/account into SBOOT_TOKEN, or %s to pair through the browser instead.\n", siteURL(), tokenUnsetLine())
 			} else {
 				fmt.Fprintln(out, "sboot: the token was not judged — retry when the platform is reachable.")
 			}
 			return code
 		}
-		fmt.Fprintf(out, "\n✓ connected as @%s via SBOOT_TOKEN — nothing to store; `%s` (and take it out of your shell profile if you put it there) if you want `sboot login` to pair this machine instead.\n", handle, tokenUnsetLine())
+		fmt.Fprintf(out, "\n✓ connected as @%s via SBOOT_TOKEN — nothing to store; %s (and take it out of your shell profile if you put it there) if you want `sboot login` to pair this machine instead.\n", handle, tokenUnsetLine())
 		return 0
 	}
 
@@ -244,6 +464,7 @@ func runLogin() int {
 		fmt.Fprintf(out, "sboot: use it directly:  %s\n", tokenSetLine(granted.Token))
 		return 1
 	}
+	noteSignIn()
 	p, _ := credentialsPath()
 	if handle != "" {
 		fmt.Fprintf(out, "\n✓ connected as @%s\n", handle)
@@ -307,7 +528,8 @@ func runLogout() int {
 		fmt.Fprintf(os.Stderr, "sboot: %v\n", err)
 		return 2
 	}
-	if _, statErr := os.Stat(p); statErr != nil {
+	_, statErr := os.Stat(p)
+	if statErr != nil {
 		fmt.Fprintln(os.Stderr, "nothing to log out — no stored login on this machine.")
 	} else if err := os.Remove(p); err != nil {
 		fmt.Fprintf(os.Stderr, "sboot: could not remove %s: %v\n", p, err)
@@ -315,8 +537,11 @@ func runLogout() int {
 	} else {
 		fmt.Fprintf(os.Stderr, "logged out — removed %s.\n", p)
 	}
+	if statErr == nil || readSignIn() != "" { // with neither, nobody was signed in here
+		writeSignIn(signedOut) // acted on once SBOOT_TOKEN is gone too
+	}
 	if os.Getenv("SBOOT_TOKEN") != "" {
-		fmt.Fprintf(os.Stderr, "note: SBOOT_TOKEN is still set in your environment and still works — `%s` too if you meant to disconnect.\n", tokenUnsetLine())
+		fmt.Fprintf(os.Stderr, "note: SBOOT_TOKEN is still set in your environment and still works — %s too if you meant to disconnect.\n", tokenUnsetLine())
 	}
 	return 0
 }
@@ -360,7 +585,7 @@ func runWhoami() int {
 		if source == "env" {
 			// `sboot login` cannot pair while the env var is set (it overrides the
 			// pairing's credential), so name the two things that CAN work.
-			fmt.Fprintf(os.Stderr, "sboot: paste a fresh token from %s/account into SBOOT_TOKEN, or `%s` and run `sboot login`.\n", siteURL(), tokenUnsetLine())
+			fmt.Fprintf(os.Stderr, "sboot: %s\n", freshTokenWay())
 		} else {
 			fmt.Fprintf(os.Stderr, "sboot: reconnect with `sboot login`, or paste a fresh token from %s/account into SBOOT_TOKEN.\n", siteURL())
 		}
@@ -373,6 +598,7 @@ func runWhoami() int {
 		fmt.Fprintf(os.Stderr, "sboot: %s (HTTP %d)\n", r.Err, resp.StatusCode)
 		return 1
 	}
+	noteSignIn()
 	fmt.Printf("@%s\n", r.User)
 	fmt.Fprintf(os.Stderr, "  %s · token: %s\n", apiURL(), tokenSourceNoun(source))
 	return 0
@@ -424,6 +650,7 @@ func verifyToken(out *os.File) (handle string, rejected bool, code int) {
 		fmt.Fprintf(out, "sboot: %s (HTTP %d)\n", r.Err, resp.StatusCode)
 		return "", false, 1
 	}
+	noteSignIn()
 	return r.User, false, 0
 }
 
@@ -461,9 +688,10 @@ func startSpinner(f *os.File, label string) (stop func()) {
 
 // tryOpen hands a URL to the OS browser, best-effort and only when a human is
 // plausibly present (a TTY): a CI job must never spawn a browser. Errors are
-// silent — the URL was already printed, which is the part that must work.
+// silent — the URL was already printed, which is the part that must work. Never under
+// SBOOT_OFFLINE: a page is the network too (G5187).
 func tryOpen(url string) {
-	if !isTerminal(os.Stderr) && !isTerminal(os.Stdout) {
+	if offline() || !isTerminal(os.Stderr) && !isTerminal(os.Stdout) {
 		return
 	}
 	var cmd *exec.Cmd

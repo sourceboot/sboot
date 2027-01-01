@@ -47,11 +47,48 @@ import (
 //
 // Purely cosmetic by design: it only ever renames or shortens, so a shape it
 // does not recognise passes through untouched.
+//
+// A refusal line the engine prints (`  os/<path> — <detail>`, or a config
+// refusal's `  os/<path> sets <key> …`) is rewritten in its path column only
+// (G4159): the rest may quote the learner's own file, as in the detail
+// "names os/helper", and a rewrite there would quote words they did not write.
 func retreeText(text, runDir, tree string) string {
 	tree = treeOr(tree)
 	if tree == stagedTree || runDir == "" {
 		return text
 	}
+	if !strings.Contains(text, "  "+stagedTree) {
+		return retreePaths(text, runDir, tree)
+	}
+	lines := strings.SplitAfter(text, "\n")
+	for i, l := range lines {
+		if k := refusalPathEnd(l); k > 0 {
+			lines[i] = retreePaths(l[:k], runDir, tree) + l[k:]
+		} else {
+			lines[i] = retreePaths(l, runDir, tree)
+		}
+	}
+	return strings.Join(lines, "")
+}
+
+// refusalPathEnd is where the path column of an engine refusal line ends (before
+// the dash of RenderTreeRefusal's line, or the word "sets" of a config refusal's),
+// or 0 for any other line.
+func refusalPathEnd(line string) int {
+	if !strings.HasPrefix(line, "  "+stagedTree+"/") && !strings.HasPrefix(line, "  "+stagedTree+`\`) {
+		return 0
+	}
+	k := -1
+	for _, sep := range []string{" — ", " sets `"} {
+		if j := strings.Index(line, sep); j > 0 && (k < 0 || j < k) {
+			k = j
+		}
+	}
+	return max(k, 0)
+}
+
+// retreePaths is retreeText's three rules over text that quotes nothing.
+func retreePaths(text, runDir, tree string) string {
 	sep := string(filepath.Separator)
 	prefixes := []string{runDir}
 	// macOS hands out symlinked temp roots (/var → /private/var); cargo may

@@ -55,7 +55,7 @@ func reportHintShown(course, stage string, h hintShown) {
 	if h.kind == "" || offline() {
 		return
 	}
-	if _, source := resolveToken(); source == "dev" && apiURL() == defaultAPI {
+	if nobodyToTell() {
 		return
 	}
 	body, err := json.Marshal(hintEvent{
